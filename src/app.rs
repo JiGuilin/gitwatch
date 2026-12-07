@@ -1004,8 +1004,9 @@ impl eframe::App for App {
                     ui.selectable_value(&mut self.kind_filter, 2, "URL");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let arrow = if self.draft.sort_desc { "↓" } else { "↑" };
+                        // 和左边的排序下拉同高：用普通按钮，别用 small_button
                         if ui
-                            .small_button(arrow)
+                            .button(arrow)
                             .on_hover_text(if self.draft.sort_desc {
                                 "当前降序（新的 / 大的在前），点击切成升序"
                             } else {
