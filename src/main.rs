@@ -76,12 +76,20 @@ fn main() -> anyhow::Result<()> {
 
     let background = has("--background") || has("-b");
     let cfg = config::load();
+    // 记住上次的窗口大小与位置
+    let mut vb = eframe::egui::ViewportBuilder::default()
+        .with_icon(icon::icon_data())
+        .with_inner_size([1120.0, 740.0])
+        .with_min_inner_size([880.0, 560.0])
+        .with_title("GitWatch · 仓库更新监视");
+    if cfg.settings.win_w >= 880.0 && cfg.settings.win_h >= 560.0 {
+        vb = vb.with_inner_size([cfg.settings.win_w, cfg.settings.win_h]);
+    }
+    if cfg.settings.win_x != 0.0 || cfg.settings.win_y != 0.0 {
+        vb = vb.with_position([cfg.settings.win_x, cfg.settings.win_y]);
+    }
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_icon(icon::icon_data())
-            .with_inner_size([1120.0, 740.0])
-            .with_min_inner_size([880.0, 560.0])
-            .with_title("GitWatch · 仓库更新监视"),
+        viewport: vb,
         ..Default::default()
     };
     let r = eframe::run_native(

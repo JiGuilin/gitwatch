@@ -17,10 +17,20 @@ mod imp {
     }
 
     pub struct Tray {
-        _icon: TrayIcon,
+        icon: TrayIcon,
+        alert: std::sync::atomic::AtomicBool,
     }
 
     fn make_icon() -> Icon {
+        make_icon_rgb(false)
+    }
+
+    fn make_icon_alert() -> Icon {
+        make_icon_rgb(true)
+    }
+
+    /// 绿色 = 一切正常，琥珀色 = 有项目落后
+    fn make_icon_rgb(alert: bool) -> Icon {
         let size = 32u32;
         let mut rgba = vec![0u8; (size * size * 4) as usize];
         let cx = 15.5f32;
@@ -33,9 +43,15 @@ mod imp {
                 let i = ((y * size + x) * 4) as usize;
                 if d <= 15.0 {
                     let edge = d > 13.5;
-                    rgba[i] = if edge { 30 } else { 46 };
-                    rgba[i + 1] = if edge { 130 } else { 168 };
-                    rgba[i + 2] = if edge { 84 } else { 104 };
+                    if alert {
+                        rgba[i] = if edge { 40 } else { 70 };
+                        rgba[i + 1] = if edge { 110 } else { 150 };
+                        rgba[i + 2] = if edge { 20 } else { 40 };
+                    } else {
+                        rgba[i] = if edge { 30 } else { 46 };
+                        rgba[i + 1] = if edge { 130 } else { 168 };
+                        rgba[i + 2] = if edge { 84 } else { 104 };
+                    }
                     rgba[i + 3] = 255;
                     let shaft = dx.abs() < 1.8 && dy > -6.0 && dy < 3.0;
                     let head = (3.0..6.5).contains(&dy) && dx.abs() < (7.0 - dy).max(0.0);
@@ -69,7 +85,28 @@ mod imp {
                 .with_menu(Box::new(menu))
                 .build()
                 .ok()?;
-            Some(Tray { _icon: icon })
+            Some(Tray {
+                icon,
+                alert: std::sync::atomic::AtomicBool::new(false),
+            })
+        }
+
+        /// 有更新时把图标换成琥珀色并在 tooltip 里报数；状态没变就不重复设置
+        pub fn set_alert(&self, behind: usize) {
+            use std::sync::atomic::Ordering;
+            let want = behind > 0;
+            if self.alert.swap(want, Ordering::Relaxed) == want {
+                return;
+            }
+            let tip = if want {
+                format!("GitWatch · {behind} 个项目有更新")
+            } else {
+                "GitWatch · 仓库更新监视".to_string()
+            };
+            let _ = self.icon.set_tooltip(Some(&tip));
+            let _ = self
+                .icon
+                .set_icon(Some(if want { make_icon_alert() } else { make_icon() }));
         }
     }
 
@@ -102,6 +139,7 @@ mod imp {
         pub fn new() -> Option<Tray> {
             None
         }
+        pub fn set_alert(&self, _behind: usize) {}
     }
     pub fn poll() -> Vec<Action> {
         Vec::new()

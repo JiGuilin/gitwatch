@@ -18,6 +18,7 @@ pub enum Cmd {
     ResetToRemote(u64),
     LoadReleases,
     LoadProjectReleases(u64),
+    LoadSize(u64),
     LoadLog(u64),
     Reschedule,
     Shutdown,
@@ -231,7 +232,18 @@ pub fn check_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
     let mut s = store.lock().unwrap();
     s.busy = false;
     s.last_check_at = Some(Instant::now());
-    let snap: Vec<(u64, String, CheckState, i64, String, String, String, String)> = s
+    #[allow(clippy::type_complexity)]
+    let snap: Vec<(
+        u64,
+        String,
+        CheckState,
+        i64,
+        String,
+        String,
+        String,
+        String,
+        bool,
+    )> = s
         .projects
         .iter()
         .filter(|p| p.enabled)
@@ -245,6 +257,7 @@ pub fn check_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
                 p.last_error.clone(),
                 p.notified_remote_head.clone(),
                 p.notified_error.clone(),
+                p.muted,
             )
         })
         .collect();
@@ -253,19 +266,21 @@ pub fn check_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
     let mut errors: Vec<String> = Vec::new();
     let mut notify: Vec<(String, i64)> = Vec::new();
     let mut marks: Vec<(u64, String, String)> = Vec::new();
-    for (id, name, state, behind, remote_head, last_error, notified_head, notified_error) in snap {
+    for (id, name, state, behind, remote_head, last_error, notified_head, notified_error, muted) in
+        snap
+    {
         match state {
             CheckState::Behind | CheckState::Diverged => {
                 let b = behind.max(1);
                 changed.push((name.clone(), b));
-                if notified_head != remote_head {
+                if !muted && notified_head != remote_head {
                     notify.push((name.clone(), b));
                     marks.push((id, remote_head.clone(), String::new()));
                 }
             }
             CheckState::Error => {
                 errors.push(name.clone());
-                if notified_error != last_error {
+                if !muted && notified_error != last_error {
                     notify.push((name.clone(), 0));
                     marks.push((id, String::new(), last_error.clone()));
                 }
@@ -719,9 +734,12 @@ fn parse_tags(v: &serde_json::Value) -> Vec<ReleaseInfo> {
 
 /// 读某个项目自己的发布列表（GitHub / Gitee / GitLab）
 pub fn load_project_releases(store: &Store, ctx: &egui::Context, id: u64) {
-    let p = {
+    let (p, settings) = {
         let s = store.lock().unwrap();
-        s.projects.iter().find(|x| x.id == id).cloned()
+        (
+            s.projects.iter().find(|x| x.id == id).cloned(),
+            s.settings.clone(),
+        )
     };
     let Some(p) = p else { return };
     let Some((rel_api, tag_api)) = release_urls(&p.url) else {
@@ -735,12 +753,12 @@ pub fn load_project_releases(store: &Store, ctx: &egui::Context, id: u64) {
     };
     let mut list = Vec::new();
     let mut err = String::new();
-    match fetch_json(&rel_api) {
+    match fetch_json(&rel_api, &settings) {
         Ok(v) => list = parse_releases(&v),
         Err(e) => err = e,
     }
     if list.is_empty() {
-        if let Ok(v) = fetch_json(&tag_api) {
+        if let Ok(v) = fetch_json(&tag_api, &settings) {
             list = parse_tags(&v);
         }
     }
@@ -769,20 +787,33 @@ pub fn load_project_releases(store: &Store, ctx: &egui::Context, id: u64) {
 
 const RELEASES_API: &str = "https://api.github.com/repos/JiGuilin/gitwatch/releases?per_page=20";
 
-fn fetch_json(url: &str) -> Result<serde_json::Value, String> {
-    let args: Vec<String> = [
-        "-sSL",
-        "--max-time",
-        "15",
-        "-H",
-        "User-Agent: gitwatch",
-        "-H",
-        "Accept: application/vnd.github+json",
-        url,
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
+/// curl 参数：带代理和 GitHub Token（Token 只发往 api.github.com）
+fn curl_args(url: &str, s: &Settings) -> Vec<String> {
+    let mut v: Vec<String> = vec![
+        "-sSL".into(),
+        "--max-time".into(),
+        "15".into(),
+        "-H".into(),
+        "User-Agent: gitwatch".into(),
+        "-H".into(),
+        "Accept: application/vnd.github+json".into(),
+    ];
+    let proxy = s.curl_proxy.trim();
+    if !proxy.is_empty() {
+        v.push("--proxy".into());
+        v.push(proxy.to_string());
+    }
+    let token = s.github_token.trim();
+    if !token.is_empty() && url.contains("://api.github.com/") {
+        v.push("-H".into());
+        v.push(format!("Authorization: Bearer {token}"));
+    }
+    v.push(url.to_string());
+    v
+}
+
+fn fetch_json(url: &str, s: &Settings) -> Result<serde_json::Value, String> {
+    let args = curl_args(url, s);
     let out = git::run_cmd("curl", None, &args, Duration::from_secs(25));
     if !out.ok {
         return Err(brief(&out.combined()));
@@ -911,7 +942,8 @@ fn parse_releases(v: &serde_json::Value) -> Vec<ReleaseInfo> {
 
 /// 读 GitHub 上的发布列表；失败只在日志里留一条
 pub fn load_releases(store: &Store, ctx: &egui::Context) {
-    let result = fetch_json(RELEASES_API);
+    let settings = { store.lock().unwrap().settings.clone() };
+    let result = fetch_json(RELEASES_API, &settings);
     {
         let mut s = store.lock().unwrap();
         match result {
@@ -956,19 +988,10 @@ fn brief(s: &str) -> String {
 }
 
 /// 调一次远程 API 拿 Star 数；失败给出可读原因
-fn fetch_stars(project: &Project) -> Result<u64, String> {
+fn fetch_stars(project: &Project, s: &Settings) -> Result<u64, String> {
     let api =
         star_api_url(&project.url).ok_or_else(|| "地址不是 GitHub / Gitee / GitLab".to_string())?;
-    let args: Vec<String> = vec![
-        "-sSL".into(),
-        "--max-time".into(),
-        "15".into(),
-        "-H".into(),
-        "User-Agent: gitwatch".into(),
-        "-H".into(),
-        "Accept: application/json".into(),
-        api,
-    ];
+    let args = curl_args(&api, s);
     let out = git::run_cmd("curl", None, &args, Duration::from_secs(25));
     if !out.ok {
         return Err(brief(&out.combined()));
@@ -984,9 +1007,12 @@ fn fetch_stars(project: &Project) -> Result<u64, String> {
 
 /// 用系统自带的 curl 读远程 Star 数；失败只在日志里留一条，不影响其它功能
 pub fn stars_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
-    let p = {
+    let (p, settings) = {
         let s = store.lock().unwrap();
-        s.projects.iter().find(|x| x.id == id).cloned()
+        (
+            s.projects.iter().find(|x| x.id == id).cloned(),
+            s.settings.clone(),
+        )
     };
     let Some(p) = p else { return };
     if star_api_url(&p.url).is_none() {
@@ -998,7 +1024,7 @@ pub fn stars_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
     if stars_failed_recently(&p.stars_failed_at) {
         return;
     }
-    let result = fetch_stars(&p);
+    let result = fetch_stars(&p, &settings);
     let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     {
         let mut s = store.lock().unwrap();
@@ -1092,7 +1118,7 @@ pub fn stars_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
                     }
                 };
                 let Some(p) = item else { break };
-                let result = fetch_stars(&p);
+                let result = fetch_stars(&p, &settings);
                 let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
                 {
                     let mut s = store.lock().unwrap();
@@ -1331,6 +1357,63 @@ pub fn delete_local_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u
     ctx.request_repaint();
 }
 
+fn fmt_bytes(n: u64) -> String {
+    let mb = n as f64 / (1024.0 * 1024.0);
+    if mb >= 1024.0 {
+        format!("{:.2} GB", mb / 1024.0)
+    } else if mb >= 1.0 {
+        format!("{mb:.0} MB")
+    } else {
+        format!("{:.0} KB", n as f64 / 1024.0)
+    }
+}
+
+fn dir_size(path: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                stack.push(e.path());
+            } else if let Ok(m) = e.metadata() {
+                total += m.len();
+            }
+        }
+    }
+    total
+}
+
+/// 算一下本地目录占多大（遍历子目录，大仓库会慢几百毫秒，所以放 worker 里跑）
+pub fn load_size(store: &Store, ctx: &egui::Context, id: u64) {
+    let p = {
+        let s = store.lock().unwrap();
+        s.projects.iter().find(|x| x.id == id).cloned()
+    };
+    let Some(p) = p else { return };
+    if p.path.trim().is_empty() {
+        let mut s = store.lock().unwrap();
+        s.log(LogLevel::Warn, &p.name, "没有本地目录，算不了占用");
+        return;
+    }
+    let size = dir_size(&PathBuf::from(&p.path));
+    {
+        let mut s = store.lock().unwrap();
+        if let Some(pp) = s.projects.iter_mut().find(|x| x.id == id) {
+            pp.size_bytes = size;
+        }
+        s.log(
+            LogLevel::Info,
+            &p.name,
+            format!("本地目录占用 {}", fmt_bytes(size)),
+        );
+    }
+    ctx.request_repaint();
+}
+
 pub fn spawn(store: Store, ctx: egui::Context, saver: Saver) -> mpsc::Sender<Cmd> {
     let (tx, rx) = mpsc::channel::<Cmd>();
     std::thread::spawn(move || {
@@ -1355,6 +1438,7 @@ pub fn spawn(store: Store, ctx: egui::Context, saver: Saver) -> mpsc::Sender<Cmd
                 Ok(Cmd::ResetToRemote(id)) => reset_to_remote(&store, &ctx, &saver, id),
                 Ok(Cmd::LoadReleases) => load_releases(&store, &ctx),
                 Ok(Cmd::LoadProjectReleases(id)) => load_project_releases(&store, &ctx, id),
+                Ok(Cmd::LoadSize(id)) => load_size(&store, &ctx, id),
                 Ok(Cmd::LoadLog(id)) => load_log(&store, &ctx, id),
                 Ok(Cmd::Reschedule) => {
                     deadline = next_deadline(&store);
@@ -1427,6 +1511,24 @@ mod tests {
             "https://gitlab.com/api/v4/projects/o%2Fsub%2Fr/releases"
         );
         assert!(release_urls("https://example.com/o/r").is_none());
+    }
+
+    #[test]
+    fn curl_args_add_token_only_for_github_api() {
+        let s = Settings {
+            github_token: "tok".into(),
+            curl_proxy: "http://127.0.0.1:7890".into(),
+            ..Default::default()
+        };
+        let a = curl_args("https://api.github.com/repos/o/r", &s);
+        assert!(a.iter().any(|x| x == "Authorization: Bearer tok"));
+        assert!(a.iter().any(|x| x == "http://127.0.0.1:7890"));
+        let b = curl_args("https://gitee.com/api/v5/repos/o/r", &s);
+        assert!(!b.iter().any(|x| x.starts_with("Authorization")));
+        let plain = Settings::default();
+        let c = curl_args("https://api.github.com/x", &plain);
+        assert!(!c.iter().any(|x| x.starts_with("Authorization")));
+        assert!(!c.iter().any(|x| x == "--proxy"));
     }
 
     #[test]

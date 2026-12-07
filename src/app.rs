@@ -38,6 +38,8 @@ pub struct App {
     batch_delete_ack: bool,
     show_releases: bool,
     show_project_releases: bool,
+    focus_filter: bool,
+    meta_edit: Option<(u64, String, String)>,
     add_input: String,
     add_name: String,
     add_branch: String,
@@ -311,6 +313,8 @@ impl App {
             batch_delete_ack: false,
             show_releases: false,
             show_project_releases: false,
+            focus_filter: false,
+            meta_edit: None,
             add_input: String::new(),
             add_name: String::new(),
             add_branch: String::new(),
@@ -569,6 +573,7 @@ impl App {
             && !p.name.to_lowercase().contains(f)
             && !p.path.to_lowercase().contains(f)
             && !p.url.to_lowercase().contains(f)
+            && !p.tags.iter().any(|t| t.to_lowercase().contains(f))
         {
             return false;
         }
@@ -763,6 +768,19 @@ impl App {
             }
         }
 
+        if let Some(tray) = &self.tray {
+            let behind = {
+                let s = self.shared.lock().unwrap();
+                s.projects
+                    .iter()
+                    .filter(|p| {
+                        p.enabled && matches!(p.state, CheckState::Behind | CheckState::Diverged)
+                    })
+                    .count()
+            };
+            tray.set_alert(behind);
+        }
+
         for action in crate::tray::poll() {
             match action {
                 crate::tray::Action::Show => self.show_main(ctx),
@@ -816,6 +834,41 @@ impl eframe::App for App {
         if let Some(m) = ctx.input(|i| i.viewport().monitor_size) {
             self.screen = Some(m);
         }
+        // 界面缩放跟着设置走
+        if (ctx.zoom_factor() - self.draft.zoom.clamp(0.8, 1.4)).abs() > 0.001 {
+            ctx.set_zoom_factor(self.draft.zoom.clamp(0.8, 1.4));
+        }
+        // 记住窗口大小与位置：只在松手后记一次，别每帧写配置
+        if ctx.input(|i| !i.pointer.any_down()) {
+            if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
+                if (r.width() - self.draft.win_w).abs() > 1.0
+                    || (r.height() - self.draft.win_h).abs() > 1.0
+                    || (r.min.x - self.draft.win_x).abs() > 1.0
+                    || (r.min.y - self.draft.win_y).abs() > 1.0
+                {
+                    self.draft.win_w = r.width();
+                    self.draft.win_h = r.height();
+                    self.draft.win_x = r.min.x;
+                    self.draft.win_y = r.min.y;
+                }
+            }
+        }
+        // 快捷键
+        let ctrl = ctx.input(|i| i.modifiers.command || i.modifiers.ctrl);
+        let plain = !ctrl && ctx.input(|i| !i.modifiers.shift);
+        if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
+            let _ = self.tx.send(Cmd::CheckAll);
+        }
+        if ctrl && ctx.input(|i| i.key_pressed(egui::Key::F)) {
+            self.focus_filter = true;
+        }
+        let step = if plain && ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+            1i32
+        } else if plain && ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+            -1i32
+        } else {
+            0
+        };
 
         let (mut projects, busy, logs, last_check, stars_progress) = {
             let s = self.shared.lock().unwrap();
@@ -829,6 +882,23 @@ impl eframe::App for App {
             )
         };
         sort_projects(&mut projects, self.draft.sort_mode, self.draft.sort_desc);
+        if step != 0 {
+            let f = self.filter.trim().to_lowercase();
+            let ids: Vec<u64> = projects
+                .iter()
+                .filter(|x| self.project_visible(x, &f))
+                .map(|x| x.id)
+                .collect();
+            if !ids.is_empty() {
+                let pos = self.selected.and_then(|s| ids.iter().position(|&x| x == s));
+                let next = match pos {
+                    Some(i) if step > 0 => (i + 1).min(ids.len() - 1),
+                    Some(i) => i.saturating_sub(1),
+                    None => 0,
+                };
+                self.selected = Some(ids[next]);
+            }
+        }
 
         egui::Panel::top("top").show(ui, |ui| {
             ui.add_space(4.0);
@@ -975,11 +1045,15 @@ impl eframe::App for App {
                             }
                         });
                     if self.filter.is_empty() {
-                        ui.add(
+                        let resp = ui.add(
                             egui::TextEdit::singleline(&mut self.filter)
-                                .hint_text("筛选项目…")
+                                .hint_text("筛选项目（Ctrl+F）")
                                 .desired_width(ui.available_width()),
                         );
+                        if self.focus_filter {
+                            resp.request_focus();
+                            self.focus_filter = false;
+                        }
                     } else {
                         // 从右往左排：先放清空按钮，输入框吃掉剩下的宽度，整行永远不超宽
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -987,11 +1061,15 @@ impl eframe::App for App {
                                 self.filter.clear();
                             }
                             let w = (ui.available_width() - 2.0).max(40.0);
-                            ui.add(
+                            let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.filter)
-                                    .hint_text("筛选项目…")
+                                    .hint_text("筛选项目（Ctrl+F）")
                                     .desired_width(w),
                             );
+                            if self.focus_filter {
+                                resp.request_focus();
+                                self.focus_filter = false;
+                            }
                         });
                     }
                 });
@@ -1478,6 +1556,66 @@ impl eframe::App for App {
                         ui.label("分支");
                         ui.label(if p.branch.is_empty() { "自动" } else { p.branch.as_str() });
                         ui.end_row();
+                        ui.label("标签 / 备注");
+                        ui.horizontal(|ui| {
+                            if p.tags.is_empty() && p.note.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("—")
+                                        .size(11.0)
+                                        .color(egui::Color32::from_gray(130)),
+                                );
+                            }
+                            if !p.tags.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(p.tags.join(" "))
+                                        .size(11.0)
+                                        .color(egui::Color32::from_rgb(120, 170, 230)),
+                                );
+                            }
+                            if !p.note.is_empty() {
+                                ui.label(egui::RichText::new(&p.note).size(11.0));
+                            }
+                            if ui.small_button("编辑").clicked() {
+                                self.meta_edit =
+                                    Some((p.id, p.tags.join(" "), p.note.clone()));
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("提醒 / 占用");
+                        ui.horizontal(|ui| {
+                            let mut muted = p.muted;
+                            if ui
+                                .checkbox(&mut muted, "静音")
+                                .on_hover_text("勾上后这个项目检查到更新也不弹通知")
+                                .changed()
+                            {
+                                {
+                                    let mut s = self.shared.lock().unwrap();
+                                    if let Some(x) =
+                                        s.projects.iter_mut().find(|x| x.id == p.id)
+                                    {
+                                        x.muted = muted;
+                                    }
+                                }
+                                self.save_now();
+                            }
+                            if p.local_ok
+                                && ui
+                                    .small_button("算占用")
+                                    .on_hover_text("遍历本地目录统计大小，大仓库会慢一点")
+                                    .clicked()
+                            {
+                                let _ = self.tx.send(Cmd::LoadSize(p.id));
+                            }
+                            if p.size_bytes > 0 {
+                                ui.label(
+                                    egui::RichText::new(fmt_size(p.size_bytes))
+                                        .size(11.0)
+                                        .color(egui::Color32::from_gray(150)),
+                                );
+                            }
+                        });
+                        ui.end_row();
                         ui.label("发布版本");
                         ui.horizontal(|ui| {
                             if ui
@@ -1538,7 +1676,12 @@ impl eframe::App for App {
                         ui.end_row();
                         if !p.remote_time.is_empty() {
                             ui.label("远程最新提交");
-                            ui.label(p.remote_time.clone());
+                            let days = days_since(&p.remote_time);
+                            ui.label(if days >= 0 {
+                                format!("{}（{} 天前）", p.remote_time, days)
+                            } else {
+                                p.remote_time.clone()
+                            });
                             ui.end_row();
                         }
                         if !p.last_update.is_empty() {
@@ -1726,6 +1869,7 @@ impl eframe::App for App {
         self.batch_delete_window(&ctx);
         self.releases_window(&ctx);
         self.project_releases_window(&ctx);
+        self.meta_window(&ctx);
         self.reset_window(&ctx);
         self.toast_window(&ctx);
     }
@@ -1785,6 +1929,14 @@ fn sort_projects(list: &mut [Project], mode: u8, desc: bool) {
     };
     // 置顶项永远在最前；同一组内按所选规则排（sort_by 稳定，默认顺序不会被搅乱）
     list.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| key(a, b)));
+}
+
+/// 从 "YYYY-MM-DD HH:MM" 算到今天过了多少天；解析不了返回 -1
+fn days_since(ts: &str) -> i64 {
+    match chrono::NaiveDateTime::parse_from_str(ts.trim(), "%Y-%m-%d %H:%M") {
+        Ok(t) => (chrono::Local::now().naive_local() - t).num_days(),
+        Err(_) => -1,
+    }
 }
 
 fn fmt_ago(secs: u64) -> String {
@@ -2206,6 +2358,27 @@ impl App {
             ui.label("命令超时");
             settings_slider_u64(ui, &mut self.draft.git_timeout_secs, 15..=1800, " 秒");
             ui.end_row();
+            ui.label("GitHub Token");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.draft.github_token)
+                        .hint_text("ghp_… 或 github_pat_…")
+                        .password(true)
+                        .desired_width(240.0),
+                );
+                settings_hint(ui, "只发给 api.github.com，用来突破 60 次/小时限额");
+            });
+            ui.end_row();
+            ui.label("curl 代理");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.draft.curl_proxy)
+                        .hint_text("http://127.0.0.1:7890")
+                        .desired_width(240.0),
+                );
+                settings_hint(ui, "Star 与版本列表走 curl，不认上面的 git 代理开关");
+            });
+            ui.end_row();
             ui.label("忽略 git 代理");
             ui.checkbox(
                 &mut self.draft.bypass_proxy,
@@ -2286,6 +2459,42 @@ impl App {
             ui.horizontal(|ui| {
                 settings_slider_usize(ui, &mut self.draft.max_logs, 200..=20000, " 条");
                 settings_hint(ui, "超出后丢弃最旧的记录");
+            });
+            ui.end_row();
+        });
+
+        settings_section(ui, "界面缩放", "整体放大或缩小，窗口大小和位置会记住");
+        settings_grid("set_zoom").show(ui, |ui| {
+            ui.label("缩放比例");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Slider::new(&mut self.draft.zoom, 0.8..=1.4)
+                        .suffix(" ×")
+                        .step_by(0.05),
+                );
+                settings_hint(ui, "100% = 原始大小；改完立即生效");
+            });
+            ui.end_row();
+            ui.label("窗口记忆");
+            ui.horizontal(|ui| {
+                settings_hint(
+                    ui,
+                    if self.draft.win_w >= 1.0 {
+                        format!(
+                            "{} × {}",
+                            self.draft.win_w.round(),
+                            self.draft.win_h.round()
+                        )
+                    } else {
+                        "还没记录".to_string()
+                    },
+                );
+                if ui.small_button("忘掉").clicked() {
+                    self.draft.win_w = 0.0;
+                    self.draft.win_h = 0.0;
+                    self.draft.win_x = 0.0;
+                    self.draft.win_y = 0.0;
+                }
             });
             ui.end_row();
         });
@@ -2429,12 +2638,19 @@ impl App {
                 self.draft.auto_stash = d.auto_stash;
                 self.draft.bypass_proxy = d.bypass_proxy;
                 self.draft.mirror_prefix = d.mirror_prefix;
+                self.draft.github_token = d.github_token;
+                self.draft.curl_proxy = d.curl_proxy;
                 self.draft.repos_dir = config::default_repos_dir().to_string_lossy().to_string();
                 self.draft.scan_depth = d.scan_depth;
                 self.draft.auto_clone_on_add = d.auto_clone_on_add;
             }
             _ => {
                 self.draft.dark = d.dark;
+                self.draft.zoom = d.zoom;
+                self.draft.win_w = d.win_w;
+                self.draft.win_h = d.win_h;
+                self.draft.win_x = d.win_x;
+                self.draft.win_y = d.win_y;
                 self.draft.font_path = d.font_path;
                 self.draft.log_autoscroll = d.log_autoscroll;
                 self.draft.max_logs = d.max_logs;
@@ -2693,6 +2909,62 @@ impl App {
             });
         if !open {
             self.show_releases = false;
+        }
+    }
+
+    fn meta_window(&mut self, ctx: &egui::Context) {
+        let Some((id, tags0, note0)) = self.meta_edit.clone() else {
+            return;
+        };
+        let mut tags = tags0;
+        let mut note = note0;
+        let mut open = true;
+        let mut save = false;
+        let mut cancel = false;
+        egui::Window::new("标签与备注")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label("标签");
+                ui.add(
+                    egui::TextEdit::singleline(&mut tags)
+                        .hint_text("空格分隔，例如 工作 学习 待清理")
+                        .desired_width(360.0),
+                );
+                settings_hint(ui, "标签也会被左上角的筛选框匹配到");
+                ui.add_space(6.0);
+                ui.label("备注");
+                ui.add(
+                    egui::TextEdit::multiline(&mut note)
+                        .desired_width(360.0)
+                        .desired_rows(3),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("保存").clicked() {
+                        save = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if save {
+            let list: Vec<String> = tags.split_whitespace().map(|t| t.to_string()).collect();
+            {
+                let mut s = self.shared.lock().unwrap();
+                if let Some(x) = s.projects.iter_mut().find(|x| x.id == id) {
+                    x.tags = list;
+                    x.note = note.clone();
+                }
+            }
+            self.save_now();
+            self.meta_edit = None;
+        } else if cancel || !open {
+            self.meta_edit = None;
         }
     }
 

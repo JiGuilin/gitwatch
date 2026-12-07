@@ -152,8 +152,19 @@ pub struct Settings {
     pub auto_stash: bool,
     pub bypass_proxy: bool,
     pub mirror_prefix: String,
+    /// GitHub API Token（只发给 api.github.com，缓解 60 次/小时限额）
+    pub github_token: String,
+    /// curl 用的代理（Star / 版本列表走 curl，不认 git 的代理设置）
+    pub curl_proxy: String,
 
     // 外观 / 数据
+    /// 界面缩放，1.0 = 原始大小
+    pub zoom: f32,
+    /// 上次窗口大小与位置（0 = 不记忆）
+    pub win_w: f32,
+    pub win_h: f32,
+    pub win_x: f32,
+    pub win_y: f32,
     pub font_path: String,
     pub dark: bool,
     pub max_logs: usize,
@@ -190,6 +201,13 @@ impl Default for Settings {
             auto_stash: false,
             bypass_proxy: true,
             mirror_prefix: String::new(),
+            github_token: String::new(),
+            curl_proxy: String::new(),
+            zoom: 1.0,
+            win_w: 0.0,
+            win_h: 0.0,
+            win_x: 0.0,
+            win_y: 0.0,
             font_path: String::new(),
             dark: true,
             max_logs: 2000,
@@ -267,6 +285,18 @@ pub struct Project {
     /// 仅运行时使用：读到的发布版本列表
     #[serde(skip)]
     pub releases: Vec<ReleaseInfo>,
+    /// 标签：用来分类，搜索框也能匹配
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// 备注
+    #[serde(default)]
+    pub note: String,
+    /// 静音提醒：检查到更新也不弹通知
+    #[serde(default)]
+    pub muted: bool,
+    /// 仅运行时使用：本地目录占用字节数（0 = 没算过）
+    #[serde(skip)]
+    pub size_bytes: u64,
 }
 
 impl Default for Project {
@@ -299,6 +329,10 @@ impl Default for Project {
             stars_failed_at: String::new(),
             dirty: 0,
             releases: Vec::new(),
+            tags: Vec::new(),
+            note: String::new(),
+            muted: false,
+            size_bytes: 0,
         }
     }
 }
