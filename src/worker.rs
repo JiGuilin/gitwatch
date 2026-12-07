@@ -16,6 +16,7 @@ pub enum Cmd {
     LoadStars(u64),
     LoadStarsAll,
     ResetToRemote(u64),
+    LoadReleases,
     LoadLog(u64),
     Reschedule,
     Shutdown,
@@ -664,6 +665,108 @@ pub fn star_api_url(url: &str) -> Option<String> {
     }
 }
 
+const RELEASES_API: &str = "https://api.github.com/repos/JiGuilin/gitwatch/releases?per_page=20";
+
+fn fetch_json(url: &str) -> Result<serde_json::Value, String> {
+    let args: Vec<String> = [
+        "-sSL",
+        "--max-time",
+        "15",
+        "-H",
+        "User-Agent: gitwatch",
+        "-H",
+        "Accept: application/vnd.github+json",
+        url,
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let out = git::run_cmd("curl", None, &args, Duration::from_secs(25));
+    if !out.ok {
+        return Err(brief(&out.combined()));
+    }
+    serde_json::from_str(out.stdout.trim()).map_err(|_| brief(&out.stdout))
+}
+
+/// 从 releases JSON 里挑界面要的部分：跳过草稿，优先给 exe 的下载地址
+fn parse_releases(v: &serde_json::Value) -> Vec<ReleaseInfo> {
+    let Some(arr) = v.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for r in arr {
+        if r.get("draft").and_then(|x| x.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let tag = r
+            .get("tag_name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        if tag.is_empty() {
+            continue;
+        }
+        let mut url = r
+            .get("html_url")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let mut size = 0u64;
+        if let Some(assets) = r.get("assets").and_then(|x| x.as_array()) {
+            for a in assets {
+                let an = a.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                if an.ends_with(".exe") {
+                    if let Some(u) = a.get("browser_download_url").and_then(|x| x.as_str()) {
+                        url = u.to_string();
+                    }
+                    size = a.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
+                    break;
+                }
+            }
+        }
+        out.push(ReleaseInfo {
+            tag,
+            name: r
+                .get("name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            published: r
+                .get("published_at")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .chars()
+                .take(10)
+                .collect(),
+            url,
+            size,
+            prerelease: r
+                .get("prerelease")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+        });
+    }
+    out
+}
+
+/// 读 GitHub 上的发布列表；失败只在日志里留一条
+pub fn load_releases(store: &Store, ctx: &egui::Context) {
+    let result = fetch_json(RELEASES_API);
+    {
+        let mut s = store.lock().unwrap();
+        match result {
+            Ok(v) => {
+                let list = parse_releases(&v);
+                let n = list.len();
+                s.releases = list;
+                s.log(LogLevel::Info, "版本", format!("已读取 {n} 个发布版本"));
+            }
+            Err(e) => s.log(LogLevel::Warn, "版本", format!("读取发布列表失败: {e}")),
+        }
+    }
+    ctx.request_repaint();
+}
+
 /// 上次读取是否已过冷却期（6 小时内不重复请求，免得撞 API 限额）
 fn stars_cooled_down(ts: &str) -> bool {
     let Ok(t) = chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%d %H:%M:%S") else {
@@ -1090,6 +1193,7 @@ pub fn spawn(store: Store, ctx: egui::Context, saver: Saver) -> mpsc::Sender<Cmd
                 Ok(Cmd::LoadStars(id)) => stars_one(&store, &ctx, &saver, id),
                 Ok(Cmd::LoadStarsAll) => stars_all(&store, &ctx, &saver),
                 Ok(Cmd::ResetToRemote(id)) => reset_to_remote(&store, &ctx, &saver, id),
+                Ok(Cmd::LoadReleases) => load_releases(&store, &ctx),
                 Ok(Cmd::LoadLog(id)) => load_log(&store, &ctx, id),
                 Ok(Cmd::Reschedule) => {
                     deadline = next_deadline(&store);
@@ -1149,6 +1253,28 @@ mod tests {
         );
         assert!(star_api_url("https://example.com/o/r").is_none());
         assert!(star_api_url("").is_none());
+    }
+
+    #[test]
+    fn parse_releases_keeps_exe_assets_and_skips_drafts() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"[{"tag_name":"v0.6.0","name":"0.6.0","published_at":"2026-12-07T06:00:00Z",
+                 "draft":false,"prerelease":true,"html_url":"https://x/y",
+                 "assets":[{"name":"gitwatch.exe","size":16000000,
+                            "browser_download_url":"https://x/y/gitwatch.exe"}]},
+                {"tag_name":"v0.5.0","name":"0.5.0","published_at":"2026-12-07T05:00:00Z",
+                 "draft":false,"prerelease":false,"html_url":"https://x/z","assets":[]},
+                {"tag_name":"v0.7.0","draft":true,"assets":[]}]"#,
+        )
+        .unwrap();
+        let list = parse_releases(&v);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].tag, "v0.6.0");
+        assert_eq!(list[0].published, "2026-12-07");
+        assert!(list[0].prerelease);
+        assert_eq!(list[0].size, 16_000_000);
+        assert!(list[0].url.ends_with("gitwatch.exe"));
+        assert_eq!(list[1].url, "https://x/z");
     }
 
     #[test]

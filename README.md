@@ -41,6 +41,12 @@
 
 ![GitWatch 界面截图](docs/screenshot-2.png)
 
+## 下载
+
+最新版在 [Releases](https://github.com/JiGuilin/gitwatch/releases) 页面，下载 `gitwatch.exe` 双击即可运行：单文件、免安装，配置存在 `%APPDATA%\GitWatch`。
+
+程序内也能看版本列表：设置 → 外观与数据 → 「版本与下载」，列出已发布的版本（标签、日期、exe 体积），点「下载」直接打开对应版本。
+
 ## 构建与运行
 
 需要 Rust 1.80+（MSVC 工具链）、git；监控 SVN 项目额外需要 svn 命令行客户端。

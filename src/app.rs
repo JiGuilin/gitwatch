@@ -36,6 +36,7 @@ pub struct App {
     multi: Vec<u64>,
     confirm_batch_delete: bool,
     batch_delete_ack: bool,
+    show_releases: bool,
     add_input: String,
     add_name: String,
     add_branch: String,
@@ -236,6 +237,7 @@ impl App {
             busy: false,
             last_check_at: None,
             stars_progress: None,
+            releases: Vec::new(),
         }));
         let store_for_save = shared.clone();
         let saver: worker::Saver = Arc::new(move || {
@@ -306,6 +308,7 @@ impl App {
             multi: Vec::new(),
             confirm_batch_delete: false,
             batch_delete_ack: false,
+            show_releases: false,
             add_input: String::new(),
             add_name: String::new(),
             add_branch: String::new(),
@@ -1694,6 +1697,7 @@ impl eframe::App for App {
         self.add_window(&ctx);
         self.delete_window(&ctx);
         self.batch_delete_window(&ctx);
+        self.releases_window(&ctx);
         self.reset_window(&ctx);
         self.toast_window(&ctx);
     }
@@ -1753,6 +1757,15 @@ fn sort_projects(list: &mut [Project], mode: u8, desc: bool) {
     };
     // 置顶项永远在最前；同一组内按所选规则排（sort_by 稳定，默认顺序不会被搅乱）
     list.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| key(a, b)));
+}
+
+fn fmt_size(bytes: u64) -> String {
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    if mb >= 1.0 {
+        format!("{mb:.1} MB")
+    } else {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    }
 }
 
 fn state_filter_label(filter: u8) -> &'static str {
@@ -2304,6 +2317,19 @@ impl App {
                 }
             });
             ui.end_row();
+            ui.label("版本与下载");
+            ui.horizontal(|ui| {
+                if ui
+                    .button("查看版本列表")
+                    .on_hover_text("从 GitHub Releases 读取已发布的版本，一键打开下载页")
+                    .clicked()
+                {
+                    self.show_releases = true;
+                    let _ = self.tx.send(Cmd::LoadReleases);
+                }
+                settings_hint(ui, format!("当前 {}", env!("CARGO_PKG_VERSION")));
+            });
+            ui.end_row();
             ui.label("版本");
             settings_hint(
                 ui,
@@ -2389,6 +2415,90 @@ impl App {
         self.draft = d;
         install_fonts(ctx, &self.draft.font_path);
         self.log(LogLevel::Info, "设置", "已恢复全部默认设置");
+    }
+
+    fn releases_window(&mut self, ctx: &egui::Context) {
+        if !self.show_releases {
+            return;
+        }
+        let releases = self.shared.lock().unwrap().releases.clone();
+        let cur = env!("CARGO_PKG_VERSION");
+        let mut open = true;
+        egui::Window::new("版本与下载")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(560.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(format!("当前版本 {cur}")).size(12.0));
+                    if ui.small_button("刷新").clicked() {
+                        let _ = self.tx.send(Cmd::LoadReleases);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("打开 Releases 页面").clicked() {
+                            let _ = open::that("https://github.com/JiGuilin/gitwatch/releases");
+                        }
+                    });
+                });
+                ui.separator();
+                if releases.is_empty() {
+                    settings_hint(ui, "还没有数据，点「刷新」读一次 GitHub Releases");
+                    return;
+                }
+                egui::ScrollArea::vertical()
+                    .max_height(300.0)
+                    .show(ui, |ui| {
+                        for r in releases.iter() {
+                            ui.horizontal(|ui| {
+                                let newer = r.tag.trim_start_matches('v') != cur;
+                                ui.label(egui::RichText::new(&r.tag).strong().color(if newer {
+                                    egui::Color32::from_rgb(232, 170, 60)
+                                } else {
+                                    egui::Color32::from_gray(150)
+                                }));
+                                if r.prerelease {
+                                    ui.label(
+                                        egui::RichText::new("预览")
+                                            .size(10.0)
+                                            .color(egui::Color32::from_rgb(232, 120, 90)),
+                                    );
+                                }
+                                ui.label(
+                                    egui::RichText::new(&r.published)
+                                        .size(11.0)
+                                        .color(egui::Color32::from_gray(140)),
+                                );
+                                if r.size > 0 {
+                                    ui.label(
+                                        egui::RichText::new(fmt_size(r.size))
+                                            .size(11.0)
+                                            .color(egui::Color32::from_gray(140)),
+                                    );
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .small_button("下载")
+                                            .on_hover_text(if r.name.is_empty() {
+                                                r.url.clone()
+                                            } else {
+                                                format!("{} · {}", r.name, r.url)
+                                            })
+                                            .clicked()
+                                        {
+                                            let _ = open::that(&r.url);
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                    });
+            });
+        if !open {
+            self.show_releases = false;
+        }
     }
 
     fn reset_window(&mut self, ctx: &egui::Context) {

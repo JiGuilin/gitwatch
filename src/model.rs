@@ -344,6 +344,17 @@ pub fn short_sha(s: &str) -> String {
     }
 }
 
+/// GitHub Releases 里的一条发布（只留界面上要显示的字段）
+#[derive(Clone, Debug, Default)]
+pub struct ReleaseInfo {
+    pub tag: String,
+    pub name: String,
+    pub published: String,
+    pub url: String,
+    pub size: u64,
+    pub prerelease: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PendingToast {
     pub title: String,
@@ -360,6 +371,8 @@ pub struct Shared {
     pub last_check_at: Option<Instant>,
     /// Star 补齐进度（已完成, 总数）；None = 没在跑
     pub stars_progress: Option<(usize, usize)>,
+    /// 已读取的发布列表（仅运行时）
+    pub releases: Vec<ReleaseInfo>,
 }
 
 impl Shared {
