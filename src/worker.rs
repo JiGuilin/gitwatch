@@ -12,6 +12,7 @@ pub enum Cmd {
     CheckOne(u64),
     Update(u64),
     CloneRemote(u64),
+    LoadLog(u64),
     Reschedule,
     Shutdown,
 }
@@ -448,6 +449,58 @@ pub fn clone_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
     ctx.request_repaint();
 }
 
+/// 读取某个项目最近的提交/版本日志（阻塞，放在 worker 线程里跑）
+pub fn load_log(store: &Store, ctx: &egui::Context, id: u64) {
+    let (settings, p) = {
+        let s = store.lock().unwrap();
+        (
+            s.settings.clone(),
+            s.projects.iter().find(|x| x.id == id).cloned(),
+        )
+    };
+    let Some(p) = p else { return };
+    let limit = 20usize;
+    let lines = match p.kind {
+        RepoKind::Svn => {
+            let target = if p.has_local() {
+                p.path.clone()
+            } else {
+                p.url.clone()
+            };
+            if target.is_empty() {
+                vec!["（没有可读取的地址）".to_string()]
+            } else {
+                crate::svn::recent_log(&target, limit, &settings)
+            }
+        }
+        RepoKind::Git => {
+            if !p.has_local() {
+                vec!["（仅 URL 跟踪，读不到提交信息；先“克隆到本地”）".to_string()]
+            } else {
+                let path = PathBuf::from(&p.path);
+                let branch = if p.branch.is_empty() {
+                    git::current_branch(&path, &settings).unwrap_or_default()
+                } else {
+                    p.branch.clone()
+                };
+                let range = if p.behind > 0 && !branch.is_empty() {
+                    Some(format!("HEAD..origin/{branch}"))
+                } else {
+                    None
+                };
+                git::recent_commits(&path, range.as_deref(), limit, &settings)
+            }
+        }
+    };
+    {
+        let mut s = store.lock().unwrap();
+        if let Some(pp) = s.projects.iter_mut().find(|x| x.id == id) {
+            pp.recent_log = lines;
+        }
+    }
+    ctx.request_repaint();
+}
+
 pub fn spawn(store: Store, ctx: egui::Context, saver: Saver) -> mpsc::Sender<Cmd> {
     let (tx, rx) = mpsc::channel::<Cmd>();
     std::thread::spawn(move || {
@@ -466,6 +519,7 @@ pub fn spawn(store: Store, ctx: egui::Context, saver: Saver) -> mpsc::Sender<Cmd
                 Ok(Cmd::CheckOne(id)) => check_single(&store, &ctx, &saver, id),
                 Ok(Cmd::Update(id)) => update_one(&store, &ctx, &saver, id),
                 Ok(Cmd::CloneRemote(id)) => clone_one(&store, &ctx, &saver, id),
+                Ok(Cmd::LoadLog(id)) => load_log(&store, &ctx, id),
                 Ok(Cmd::Reschedule) => {
                     deadline = next_deadline(&store);
                 }

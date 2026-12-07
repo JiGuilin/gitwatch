@@ -140,6 +140,34 @@ pub fn check_remote(project: &Project, s: &Settings) -> CheckResult {
     res
 }
 
+/// 读取最近版本日志（-q 只取头部信息）：r2 | admin | 2026-12-07 11:35
+pub fn recent_log(target: &str, limit: usize, s: &Settings) -> Vec<String> {
+    let n = limit.to_string();
+    let out = run(&["log", "-l", &n, "-q", target], None, s);
+    if !out.ok {
+        return vec![format!(
+            "读取版本日志失败: {}",
+            git::first_line(&out.combined())
+        )];
+    }
+    let mut lines = Vec::new();
+    for raw in out.stdout.lines() {
+        let t = raw.trim();
+        if t.is_empty() || t.starts_with('-') {
+            continue;
+        }
+        let parts: Vec<&str> = t.splitn(4, '|').map(|x| x.trim()).collect();
+        if parts.len() >= 3 {
+            let date = parts[2].split('(').next().unwrap_or("").trim();
+            let date = date.split('.').next().unwrap_or(date).trim();
+            lines.push(format!("{} | {} | {}", parts[0], parts[1], date));
+        } else {
+            lines.push(t.to_string());
+        }
+    }
+    lines
+}
+
 pub fn update(project: &Project, s: &Settings) -> GitOut {
     let path = PathBuf::from(&project.path);
     run(&["update"], Some(&path), s)

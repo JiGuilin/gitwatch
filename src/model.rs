@@ -218,6 +218,9 @@ pub struct Project {
     pub remote_head: String,
     pub last_check: String,
     pub last_error: String,
+    /// 仅运行时使用：最近提交/版本日志
+    #[serde(skip)]
+    pub recent_log: Vec<String>,
     /// 仅运行时使用：正在检查/更新/克隆
     #[serde(skip)]
     pub checking: bool,
@@ -252,6 +255,7 @@ impl Default for Project {
             remote_head: String::new(),
             last_check: String::new(),
             last_error: String::new(),
+            recent_log: Vec::new(),
             checking: false,
             remote_time: String::new(),
             last_update: String::new(),

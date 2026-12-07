@@ -176,6 +176,24 @@ pub struct CheckResult {
     pub log_lines: Vec<String>,
 }
 
+/// 读取最近提交；range 形如 "HEAD..origin/main"，为空则取当前分支最新几条
+pub fn recent_commits(path: &Path, range: Option<&str>, limit: usize, s: &Settings) -> Vec<String> {
+    let n = format!("-{limit}");
+    let mut args: Vec<&str> = vec!["log", "--oneline", "--no-decorate", "-n", &n];
+    if let Some(r) = range {
+        args.push(r);
+    }
+    let out = run_git(Some(path), &git_args(s, &args), timeout_of(s));
+    if !out.ok {
+        return vec![format!("读取提交记录失败: {}", first_line(&out.combined()))];
+    }
+    out.stdout
+        .lines()
+        .map(|l| l.trim_end().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
 pub fn commit_time(path: &Path, rev: &str, s: &Settings) -> String {
     let out = run_git(
         Some(path),

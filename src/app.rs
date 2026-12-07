@@ -21,6 +21,7 @@ pub struct App {
     selected: Option<u64>,
     filter: String,
     kind_filter: u8,
+    last_selected: Option<u64>,
     log_filter: String,
     show_add: bool,
     show_settings: bool,
@@ -238,6 +239,7 @@ impl App {
             selected: None,
             filter: String::new(),
             kind_filter: 0,
+            last_selected: None,
             log_filter: String::new(),
             show_add: false,
             show_settings: false,
@@ -881,6 +883,13 @@ impl eframe::App for App {
                     });
             });
 
+        if self.last_selected != self.selected {
+            self.last_selected = self.selected;
+            if let Some(id) = self.selected {
+                let _ = self.tx.send(Cmd::LoadLog(id));
+            }
+        }
+
         let selected_project = projects
             .iter()
             .find(|p| Some(p.id) == self.selected)
@@ -1002,6 +1011,35 @@ impl eframe::App for App {
                         }
                         self.save_now();
                     }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("最近的提交 / 版本").size(12.0).strong());
+                        if ui.button("刷新").clicked() {
+                            let _ = self.tx.send(Cmd::LoadLog(p.id));
+                        }
+                    });
+                    egui::ScrollArea::vertical()
+                        .id_salt("recent_log")
+                        .max_height(170.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if p.recent_log.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("（加载中或暂无记录）")
+                                        .size(11.0)
+                                        .color(egui::Color32::from_gray(130)),
+                                );
+                            } else {
+                                for line in p.recent_log.iter() {
+                                    ui.label(
+                                        egui::RichText::new(line)
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(egui::Color32::from_gray(200)),
+                                    );
+                                }
+                            }
+                        });
                     ui.separator();
                     ui.label(egui::RichText::new("该项目最近日志").size(12.0).strong());
                     egui::ScrollArea::vertical()
