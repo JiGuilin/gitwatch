@@ -28,6 +28,7 @@ pub struct App {
     add_name: String,
     add_branch: String,
     add_clone: bool,
+    add_kind: u8,
     toast: Option<ToastView>,
     tray: Option<crate::tray::Tray>,
     screen: Option<egui::Vec2>,
@@ -98,7 +99,7 @@ fn derive_name_from_path(path: &str) -> String {
 }
 
 pub fn is_repo(dir: &Path) -> bool {
-    dir.join(".git").exists()
+    crate::model::is_any_repo(dir)
 }
 
 /// 递归找出目录下所有 git 仓库（遇到仓库就不再往里钻）
@@ -244,6 +245,7 @@ impl App {
             add_name: String::new(),
             add_branch: String::new(),
             add_clone: false,
+            add_kind: 0,
             toast: None,
             tray,
             screen: None,
@@ -303,6 +305,7 @@ impl App {
         let mut proj = Project {
             path: path.clone(),
             name: derive_name_from_path(&path),
+            kind: crate::model::detect_kind(&p),
             ..Default::default()
         };
         let id = {
@@ -323,6 +326,11 @@ impl App {
             return;
         }
         let mut proj = Project {
+            kind: if self.add_kind == 2 {
+                RepoKind::Svn
+            } else {
+                RepoKind::Git
+            },
             url: u.clone(),
             name: if name.trim().is_empty() {
                 derive_name_from_url(&u)
@@ -365,6 +373,7 @@ impl App {
                 let mut proj = Project {
                     path: d.to_string_lossy().to_string(),
                     name: derive_name_from_path(&d.to_string_lossy()),
+                    kind: crate::model::detect_kind(&d),
                     ..Default::default()
                 };
                 proj.id = next;
@@ -744,12 +753,22 @@ impl eframe::App for App {
                                         if ui.selectable_label(sel, title).clicked() {
                                             self.selected = Some(p.id);
                                         }
+                                        let kind = p.kind_label();
                                         let (tag, tag_color) = if is_local {
-                                            ("本地", egui::Color32::from_rgb(96, 176, 128))
+                                            (
+                                                format!("本地·{kind}"),
+                                                egui::Color32::from_rgb(96, 176, 128),
+                                            )
                                         } else if !p.url.is_empty() {
-                                            ("URL", egui::Color32::from_rgb(108, 156, 226))
+                                            (
+                                                format!("URL·{kind}"),
+                                                egui::Color32::from_rgb(108, 156, 226),
+                                            )
                                         } else {
-                                            ("无效", egui::Color32::from_rgb(200, 120, 120))
+                                            (
+                                                "无效".to_string(),
+                                                egui::Color32::from_rgb(200, 120, 120),
+                                            )
                                         };
                                         ui.label(
                                             egui::RichText::new(tag).size(9.0).color(tag_color),
@@ -890,11 +909,11 @@ impl eframe::App for App {
                     egui::Grid::new("detail").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                         ui.label("类型");
                         ui.label(if p.has_local() {
-                            "本地克隆仓库"
+                            format!("{} · 本地工作副本", p.kind_label())
                         } else if !p.url.is_empty() {
-                            "URL 跟踪（未克隆到本地）"
+                            format!("{} · URL 跟踪（未克隆到本地）", p.kind_label())
                         } else {
-                            "无效（既无地址也无本地目录）"
+                            "无效（既无地址也无本地目录）".to_string()
                         });
                         ui.end_row();
                         ui.label("远程地址");
@@ -1350,6 +1369,13 @@ impl App {
                     .num_columns(2)
                     .spacing([12.0, 8.0])
                     .show(ui, |ui| {
+                        ui.label("类型");
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.add_kind, 0, "自动");
+                            ui.selectable_value(&mut self.add_kind, 1, "Git");
+                            ui.selectable_value(&mut self.add_kind, 2, "SVN");
+                        });
+                        ui.end_row();
                         ui.label("显示名称");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.add_name)
@@ -1386,6 +1412,8 @@ impl App {
                 || v.starts_with("https://")
                 || v.starts_with("git@")
                 || v.starts_with("ssh://")
+                || v.starts_with("svn://")
+                || v.starts_with("svn+ssh://")
             {
                 let name = self.add_name.clone();
                 let branch = self.add_branch.clone();

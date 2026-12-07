@@ -2,6 +2,16 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本。
 
+## [0.4.0] - 2026-12-07
+
+### 新增
+
+- SVN 项目监控：新增 src/svn.rs，用 svn info 读取工作副本版本与远程 HEAD 版本比对，落后按版本号计数
+- 项目类型字段 RepoKind（Git / SVN）：添加本地目录时按 .git / .svn 自动识别，URL 项目可在添加对话框手动选择类型
+- 扫描目录与拖拽同时识别 SVN 工作副本；类型标签显示为「本地·SVN」「URL·SVN」
+- SVN 更新走 svn update，克隆走 svn checkout；详情页类型行标明 Git / SVN
+- --check 无界面检查同样按类型分派
+
 ## [0.3.0] - 2026-12-07
 
 ### 新增

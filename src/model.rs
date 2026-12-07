@@ -194,6 +194,13 @@ impl Default for Settings {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum RepoKind {
+    #[default]
+    Git,
+    Svn,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Project {
@@ -201,6 +208,7 @@ pub struct Project {
     pub name: String,
     pub url: String,
     pub path: String,
+    pub kind: RepoKind,
     pub branch: String,
     pub enabled: bool,
     pub state: CheckState,
@@ -234,6 +242,7 @@ impl Default for Project {
             name: String::new(),
             url: String::new(),
             path: String::new(),
+            kind: RepoKind::Git,
             branch: String::new(),
             enabled: true,
             state: CheckState::Unknown,
@@ -254,8 +263,33 @@ impl Default for Project {
 
 impl Project {
     pub fn has_local(&self) -> bool {
-        !self.path.is_empty() && Path::new(&self.path).join(".git").exists()
+        if self.path.is_empty() {
+            return false;
+        }
+        let p = Path::new(&self.path);
+        p.join(".git").exists() || p.join(".svn").exists()
     }
+
+    pub fn kind_label(&self) -> &'static str {
+        match self.kind {
+            RepoKind::Git => "Git",
+            RepoKind::Svn => "SVN",
+        }
+    }
+}
+
+pub fn detect_kind(dir: &Path) -> RepoKind {
+    if dir.join(".git").exists() {
+        RepoKind::Git
+    } else if dir.join(".svn").exists() {
+        RepoKind::Svn
+    } else {
+        RepoKind::Git
+    }
+}
+
+pub fn is_any_repo(dir: &Path) -> bool {
+    dir.join(".git").exists() || dir.join(".svn").exists()
 }
 
 pub fn short_sha(s: &str) -> String {

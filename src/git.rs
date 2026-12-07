@@ -26,7 +26,11 @@ impl GitOut {
 }
 
 pub fn run_git(cwd: Option<&Path>, args: &[String], timeout: Duration) -> GitOut {
-    let mut cmd = Command::new("git");
+    run_cmd("git", cwd, args, timeout)
+}
+
+pub fn run_cmd(prog: &str, cwd: Option<&Path>, args: &[String], timeout: Duration) -> GitOut {
+    let mut cmd = Command::new(prog);
     cmd.args(args);
     if let Some(d) = cwd {
         cmd.current_dir(d);

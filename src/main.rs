@@ -7,6 +7,7 @@ mod git;
 mod icon;
 mod logging;
 mod model;
+mod svn;
 mod tray;
 mod worker;
 
@@ -123,7 +124,7 @@ fn scan_command(dir: &str) -> anyhow::Result<()> {
     for p in &found {
         println!("  - {}", p.display());
     }
-    println!("共 {} 个 git 仓库", found.len());
+    println!("共 {} 个仓库（Git / SVN）", found.len());
     Ok(())
 }
 
@@ -145,9 +146,15 @@ fn headless_check() -> anyhow::Result<()> {
     );
     for p in cfg.projects.iter().filter(|p| p.enabled) {
         let res = if p.has_local() {
-            git::check_local(p, &settings)
+            match p.kind {
+                model::RepoKind::Svn => svn::check_local(p, &settings),
+                model::RepoKind::Git => git::check_local(p, &settings),
+            }
         } else if !p.url.is_empty() {
-            git::check_remote(p, &settings)
+            match p.kind {
+                model::RepoKind::Svn => svn::check_remote(p, &settings),
+                model::RepoKind::Git => git::check_remote(p, &settings),
+            }
         } else {
             continue;
         };

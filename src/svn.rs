@@ -1,0 +1,165 @@
+use crate::git::{self, CheckResult, GitOut};
+use crate::model::{CheckState, Project, Settings};
+use std::path::PathBuf;
+use std::time::Duration;
+
+fn timeout_of(s: &Settings) -> Duration {
+    Duration::from_secs(s.git_timeout_secs.clamp(10, 3600))
+}
+
+fn run(args: &[&str], cwd: Option<&PathBuf>, s: &Settings) -> GitOut {
+    let mut v: Vec<String> = Vec::new();
+    v.push("--non-interactive".to_string());
+    for a in args {
+        v.push((*a).to_string());
+    }
+    git::run_cmd("svn", cwd.map(|p| p.as_path()), &v, timeout_of(s))
+}
+
+/// 取 svn info 的某个字段；target 为空表示当前工作副本
+fn show_item(cwd: Option<&PathBuf>, item: &str, target: Option<&str>, s: &Settings) -> String {
+    let mut args: Vec<String> = vec!["info".into(), "--show-item".into(), item.into()];
+    if let Some(t) = target {
+        args.push(t.into());
+    }
+    let refs: Vec<&str> = args.iter().map(|x| x.as_str()).collect();
+    let out = run(&refs, cwd, s);
+    if out.ok {
+        out.stdout.trim().to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn norm_date(raw: &str) -> String {
+    // 2026-12-07T11:20:33.123456Z -> 2026-12-07 11:20
+    let t = raw.trim();
+    if t.len() >= 16 {
+        t[..16].replace('T', " ")
+    } else {
+        t.to_string()
+    }
+}
+
+fn new_result(project: &Project) -> CheckResult {
+    CheckResult {
+        state: CheckState::Error,
+        behind: 0,
+        ahead: 0,
+        local_head: project.local_head.clone(),
+        remote_head: project.remote_head.clone(),
+        branch: String::new(),
+        url: project.url.clone(),
+        note: String::new(),
+        remote_time: String::new(),
+        log_lines: Vec::new(),
+    }
+}
+
+pub fn check_local(project: &Project, s: &Settings) -> CheckResult {
+    let mut res = new_result(project);
+    let path = PathBuf::from(&project.path);
+    if !path.join(".svn").exists() {
+        res.note = "本地目录不是 SVN 工作副本".into();
+        return res;
+    }
+    let local_rev = show_item(Some(&path), "revision", None, s);
+    if local_rev.is_empty() {
+        res.note = "读取工作副本版本失败".into();
+        return res;
+    }
+    let local_url = show_item(Some(&path), "url", None, s);
+    if !local_url.is_empty() {
+        res.url = local_url.clone();
+    }
+    let target = if local_url.is_empty() {
+        res.url.clone()
+    } else {
+        local_url
+    };
+    if target.is_empty() {
+        res.note = "无法确定 SVN 地址".into();
+        return res;
+    }
+    let remote_rev = show_item(None, "revision", Some(&target), s);
+    if remote_rev.is_empty() {
+        res.note = "读取远程版本失败（网络或地址不可用）".into();
+        return res;
+    }
+    res.remote_time = norm_date(&show_item(None, "last-changed-date", Some(&target), s));
+    res.local_head = format!("r{}", local_rev.trim());
+    res.remote_head = format!("r{}", remote_rev.trim());
+
+    let l: i64 = local_rev.trim().parse().unwrap_or(-1);
+    let r: i64 = remote_rev.trim().parse().unwrap_or(-1);
+    if l < 0 || r < 0 {
+        res.note = "版本号解析失败".into();
+        return res;
+    }
+    if r > l {
+        res.state = CheckState::Behind;
+        res.behind = r - l;
+        res.note = format!("落后 {} 个版本（r{} → r{}）", r - l, l, r);
+    } else if r == l {
+        res.state = CheckState::UpToDate;
+        res.note = format!("已是最新（r{l}）");
+    } else {
+        res.state = CheckState::Ahead;
+        res.note = format!("工作副本版本高于远程（r{l} > r{r}）");
+    }
+    res
+}
+
+pub fn check_remote(project: &Project, s: &Settings) -> CheckResult {
+    let mut res = new_result(project);
+    if project.url.trim().is_empty() {
+        res.note = "缺少仓库地址".into();
+        return res;
+    }
+    let url = project.url.trim().to_string();
+    let remote_rev = show_item(None, "revision", Some(&url), s);
+    if remote_rev.is_empty() {
+        res.note = "svn info 失败（网络或地址不可用）".into();
+        return res;
+    }
+    res.remote_head = format!("r{}", remote_rev.trim());
+    res.remote_time = norm_date(&show_item(None, "last-changed-date", Some(&url), s));
+
+    let prev = project.remote_head.trim().to_string();
+    if prev.is_empty() {
+        res.state = CheckState::UpToDate;
+        res.note = format!("已记录基线 {}", res.remote_head);
+    } else if prev == res.remote_head {
+        res.state = CheckState::UpToDate;
+        res.note = "已是最新".into();
+    } else {
+        res.state = CheckState::Behind;
+        res.behind = 1;
+        res.note = format!("远程有新提交 {prev} → {}", res.remote_head);
+    }
+    res
+}
+
+pub fn update(project: &Project, s: &Settings) -> GitOut {
+    let path = PathBuf::from(&project.path);
+    run(&["update"], Some(&path), s)
+}
+
+pub fn checkout(url: &str, dest: &std::path::Path, s: &Settings) -> GitOut {
+    let dest_s = dest.to_string_lossy().to_string();
+    run(&["checkout", url, &dest_s], None, s)
+}
+
+pub fn version() -> String {
+    let out = git::run_cmd(
+        "svn",
+        None,
+        &["--version".to_string(), "--quiet".to_string()],
+        Duration::from_secs(15),
+    );
+    if out.ok {
+        format!("svn {}", out.stdout.trim())
+    } else {
+        String::new()
+    }
+}

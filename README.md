@@ -20,6 +20,7 @@
   - 本地已 clone 的目录：`git fetch` 后统计 `HEAD..origin/<branch>` 的落后/领先提交数
   - 拖拽添加：把文件夹拖进窗口即可；拖入普通目录会自动扫描其中所有 git 仓库
   - 一键扫描：左栏「扫描目录」按「扫描深度」（默认 3 层）递归批量添加
+- **Git / SVN 双支持**：本地工作副本按 `.git` / `.svn` 自动识别（添加时可手动指定），SVN 用 `svn info` 比对本地与远程版本号
 - **定时检查**：默认 30 分钟，可设 0 = 只手动；支持启动时立即检查一次
 - **后台常驻**：托盘图标 + 菜单（显示主界面 / 立即检查 / 退出）；关闭窗口默认隐藏到托盘
 - **开机自启**：写入 HKCU 的 Run 注册表项，带 `--background` 启动
@@ -36,7 +37,7 @@
 
 ## 构建与运行
 
-需要 Rust 1.80+（MSVC 工具链）、git。
+需要 Rust 1.80+（MSVC 工具链）、git；监控 SVN 项目额外需要 svn 命令行客户端。
 
     git clone https://github.com/JiGuilin/gitwatch.git
     cd gitwatch

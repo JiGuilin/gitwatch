@@ -97,13 +97,27 @@ fn apply_result(store: &Store, pid: u64, res: &CheckResult, settings: &Settings)
 }
 
 fn check_one(settings: &Settings, p: &Project) -> CheckResult {
-    let has_local = !p.path.trim().is_empty() && PathBuf::from(&p.path).join(".git").exists();
-    if has_local {
-        git::check_local(p, settings)
-    } else if !p.url.trim().is_empty() {
-        git::check_remote(p, settings)
-    } else {
-        err_result(p, "既没有可用的本地目录，也没有远程地址")
+    match p.kind {
+        RepoKind::Svn => {
+            if p.has_local() {
+                crate::svn::check_local(p, settings)
+            } else if !p.url.trim().is_empty() {
+                crate::svn::check_remote(p, settings)
+            } else {
+                err_result(p, "既没有可用的本地目录，也没有远程地址")
+            }
+        }
+        RepoKind::Git => {
+            let has_local =
+                !p.path.trim().is_empty() && PathBuf::from(&p.path).join(".git").exists();
+            if has_local {
+                git::check_local(p, settings)
+            } else if !p.url.trim().is_empty() {
+                git::check_remote(p, settings)
+            } else {
+                err_result(p, "既没有可用的本地目录，也没有远程地址")
+            }
+        }
     }
 }
 
@@ -300,7 +314,7 @@ pub fn update_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
     };
     let Some(p) = p else { return };
 
-    let has_local = !p.path.trim().is_empty() && PathBuf::from(&p.path).join(".git").exists();
+    let has_local = p.has_local();
     if !has_local {
         clone_one(store, ctx, saver, id);
         return;
@@ -315,7 +329,10 @@ pub fn update_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
 
     mark_checking(store, id, true);
     ctx.request_repaint();
-    let out = git::pull_project(&p, &settings);
+    let out = match p.kind {
+        RepoKind::Svn => crate::svn::update(&p, &settings),
+        RepoKind::Git => git::pull_project(&p, &settings),
+    };
     let ok = out.ok;
     let text = out.combined();
     {
@@ -348,7 +365,10 @@ pub fn update_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
     ctx.request_repaint();
 
     // 更新后立刻复核一次状态
-    let res = git::check_local(&p, &settings);
+    let res = match p.kind {
+        RepoKind::Svn => crate::svn::check_local(&p, &settings),
+        RepoKind::Git => git::check_local(&p, &settings),
+    };
     apply_result(store, id, &res, &settings);
     saver();
     ctx.request_repaint();
@@ -387,7 +407,10 @@ pub fn clone_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
 
     mark_checking(store, id, true);
     ctx.request_repaint();
-    let out = git::clone_project(&p.url, &dest, &settings);
+    let out = match p.kind {
+        RepoKind::Svn => crate::svn::checkout(&p.url, &dest, &settings),
+        RepoKind::Git => git::clone_project(&p.url, &dest, &settings),
+    };
     {
         let mut s = store.lock().unwrap();
         if out.ok {
@@ -414,7 +437,10 @@ pub fn clone_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
             s.projects.iter().find(|x| x.id == id).cloned()
         };
         if let Some(p2) = p2 {
-            let res = git::check_local(&p2, &settings);
+            let res = match p2.kind {
+                RepoKind::Svn => crate::svn::check_local(&p2, &settings),
+                RepoKind::Git => git::check_local(&p2, &settings),
+            };
             apply_result(store, id, &res, &settings);
         }
     }
