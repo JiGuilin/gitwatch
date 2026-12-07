@@ -159,6 +159,7 @@ pub struct Settings {
     pub max_logs: usize,
     pub repos_dir: String,
     pub auto_clone_on_add: bool,
+    pub scan_depth: u32,
 }
 
 impl Default for Settings {
@@ -185,6 +186,7 @@ impl Default for Settings {
             max_logs: 2000,
             repos_dir: String::new(),
             auto_clone_on_add: false,
+            scan_depth: 3,
         }
     }
 }

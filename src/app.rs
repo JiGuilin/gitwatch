@@ -3,7 +3,7 @@ use crate::git;
 use crate::model::*;
 use crate::worker::{self, Cmd};
 use eframe::egui;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -90,6 +90,68 @@ fn derive_name_from_path(path: &str) -> String {
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "repo".to_string())
+}
+
+pub fn is_repo(dir: &Path) -> bool {
+    dir.join(".git").exists()
+}
+
+/// 递归找出目录下所有 git 仓库（遇到仓库就不再往里钻）
+pub fn collect_repos(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+    if is_repo(dir) {
+        out.push(dir.to_path_buf());
+        return;
+    }
+    if depth == 0 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let name = p
+            .file_name()
+            .map(|s| s.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if name.starts_with('.') || name == "node_modules" || name == "target" || name == "vendor" {
+            continue;
+        }
+        collect_repos(&p, depth - 1, out);
+    }
+}
+
+fn pick_folder() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = '选择要扫描的目录'; $d.ShowNewFolderButton = $false; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }";
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", script])
+            .creation_flags(0x0800_0000)
+            .output()
+            .ok()?;
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return if s.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(s))
+        };
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+fn norm_path(p: &str) -> String {
+    p.trim()
+        .trim_end_matches(['\\', '/'])
+        .replace('/', "\\")
+        .to_lowercase()
 }
 
 impl App {
@@ -235,6 +297,109 @@ impl App {
         }
     }
 
+    /// 把找到的仓库批量加入列表，返回 (新增, 跳过)
+    fn add_found(&mut self, found: Vec<PathBuf>) -> (usize, usize) {
+        let mut added = 0usize;
+        let mut skipped = 0usize;
+        {
+            let mut s = self.shared.lock().unwrap();
+            let mut next = s.projects.iter().map(|p| p.id).max().unwrap_or(0) + 1;
+            let existing: Vec<String> = s.projects.iter().map(|p| norm_path(&p.path)).collect();
+            for d in found {
+                let key = norm_path(&d.to_string_lossy());
+                if existing.iter().any(|e| *e == key) {
+                    skipped += 1;
+                    continue;
+                }
+                let mut proj = Project {
+                    path: d.to_string_lossy().to_string(),
+                    name: derive_name_from_path(&d.to_string_lossy()),
+                    ..Default::default()
+                };
+                proj.id = next;
+                next += 1;
+                s.projects.push(proj);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.save_now();
+            let _ = self.tx.send(Cmd::CheckAll);
+        }
+        (added, skipped)
+    }
+
+    /// 扫描一个目录，把其中所有 git 仓库加进来
+    fn scan_dir(&mut self, dir: PathBuf) {
+        let mut found = Vec::new();
+        collect_repos(&dir, self.draft.scan_depth.max(1), &mut found);
+        if found.is_empty() {
+            self.log(
+                LogLevel::Warn,
+                "扫描",
+                format!(
+                    "{} 下没找到 git 仓库（深度 {} 层）",
+                    dir.display(),
+                    self.draft.scan_depth
+                ),
+            );
+            return;
+        }
+        let total = found.len();
+        let (added, skipped) = self.add_found(found);
+        let level = if added > 0 {
+            LogLevel::Ok
+        } else {
+            LogLevel::Info
+        };
+        self.log(
+            level,
+            "扫描",
+            format!(
+                "{} 下发现 {total} 个仓库：新增 {added} 个，跳过已存在 {skipped} 个",
+                dir.display()
+            ),
+        );
+    }
+
+    fn handle_drops(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        if dropped.is_empty() {
+            return;
+        }
+        let mut single: Vec<PathBuf> = Vec::new();
+        for d in dropped {
+            if d.is_file() {
+                self.log(
+                    LogLevel::Warn,
+                    "拖拽",
+                    format!("{} 不是目录，已忽略", d.display()),
+                );
+                continue;
+            }
+            if is_repo(&d) {
+                single.push(d);
+            } else {
+                self.scan_dir(d);
+            }
+        }
+        if !single.is_empty() {
+            let total = single.len();
+            let (added, skipped) = self.add_found(single);
+            self.log(
+                LogLevel::Ok,
+                "拖拽",
+                format!("拖入 {total} 个仓库：新增 {added} 个，跳过已存在 {skipped} 个"),
+            );
+        }
+    }
+
     fn remove(&mut self, id: u64) {
         {
             let mut s = self.shared.lock().unwrap();
@@ -347,6 +512,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.pump(&ctx);
+        self.handle_drops(&ctx);
         ctx.set_visuals(if self.draft.dark {
             egui::Visuals::dark()
         } else {
@@ -437,6 +603,22 @@ impl eframe::App for App {
             .default_size(310.0)
             .show(ui, |ui| {
                 ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("＋ 添加").clicked() {
+                        self.show_add = true;
+                    }
+                    if ui.button("扫描目录").clicked() {
+                        if let Some(dir) = pick_folder() {
+                            self.scan_dir(dir);
+                        }
+                    }
+                });
+                ui.label(
+                    egui::RichText::new("也可把文件夹直接拖进来")
+                        .size(11.0)
+                        .color(egui::Color32::from_gray(130)),
+                );
+                ui.add_space(4.0);
                 let w = ui.available_width();
                 ui.add(
                     egui::TextEdit::singleline(&mut self.filter)
@@ -913,6 +1095,15 @@ impl App {
                                         let _ = open::that(&self.draft.repos_dir);
                                     }
                                 });
+                                ui.end_row();
+                                ui.label("扫描深度");
+                                let mut scan_depth = self.draft.scan_depth as i32;
+                                if ui
+                                    .add(egui::Slider::new(&mut scan_depth, 1..=6).suffix(" 层"))
+                                    .changed()
+                                {
+                                    self.draft.scan_depth = scan_depth.max(1) as u32;
+                                }
                                 ui.end_row();
                                 ui.label("添加时克隆");
                                 ui.checkbox(

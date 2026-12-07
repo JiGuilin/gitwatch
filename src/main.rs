@@ -15,6 +15,11 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let has = |name: &str| args.iter().any(|a| a == name);
 
+    if let Some(i) = args.iter().position(|a| a == "--scan") {
+        let dir = args.get(i + 1).cloned().unwrap_or_else(|| ".".to_string());
+        return scan_command(&dir);
+    }
+
     if has("--selftest") {
         return selftest();
     }
@@ -27,6 +32,7 @@ fn main() -> anyhow::Result<()> {
         println!("  --background 启动并隐藏主窗口，仅在托盘/后台运行");
         println!("  --check      无界面检查一遍所有项目并打印结果");
         println!("  --selftest   自检（不检查网络）");
+        println!("  --scan <dir> 扫描目录下所有 git 仓库并打印（不写入配置）");
         return Ok(());
     }
 
@@ -88,6 +94,21 @@ fn selftest() -> anyhow::Result<()> {
     })?;
     println!("配置回写   : OK");
     println!("自检完成");
+    Ok(())
+}
+
+fn scan_command(dir: &str) -> anyhow::Result<()> {
+    let root = std::path::PathBuf::from(dir);
+    if !root.is_dir() {
+        anyhow::bail!("{} 不是目录", root.display());
+    }
+    let mut found = Vec::new();
+    app::collect_repos(&root, 4, &mut found);
+    println!("扫描 {} …", root.display());
+    for p in &found {
+        println!("  - {}", p.display());
+    }
+    println!("共 {} 个 git 仓库", found.len());
     Ok(())
 }
 
