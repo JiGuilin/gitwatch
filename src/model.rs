@@ -291,12 +291,6 @@ pub struct Project {
     /// 备注
     #[serde(default)]
     pub note: String,
-    /// 静音提醒：检查到更新也不弹通知
-    #[serde(default)]
-    pub muted: bool,
-    /// 仅运行时使用：本地目录占用字节数（0 = 没算过）
-    #[serde(skip)]
-    pub size_bytes: u64,
 }
 
 impl Default for Project {
@@ -331,8 +325,6 @@ impl Default for Project {
             releases: Vec::new(),
             tags: Vec::new(),
             note: String::new(),
-            muted: false,
-            size_bytes: 0,
         }
     }
 }

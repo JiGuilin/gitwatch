@@ -1582,42 +1582,6 @@ impl eframe::App for App {
                             }
                         });
                         ui.end_row();
-                        ui.label("禁止提醒");
-                        let mut muted = p.muted;
-                        if ui
-                            .checkbox(&mut muted, "检查到更新也不弹通知")
-                            .changed()
-                        {
-                            {
-                                let mut s = self.shared.lock().unwrap();
-                                if let Some(x) = s.projects.iter_mut().find(|x| x.id == p.id) {
-                                    x.muted = muted;
-                                }
-                            }
-                            self.save_now();
-                        }
-                        ui.end_row();
-                        ui.label("占用大小");
-                        ui.horizontal(|ui| {
-                            if p.local_ok
-                                && ui
-                                    .small_button("计算")
-                                    .on_hover_text("遍历本地目录统计大小，大仓库会慢一点")
-                                    .clicked()
-                            {
-                                let _ = self.tx.send(Cmd::LoadSize(p.id));
-                            }
-                            ui.label(if p.size_bytes > 0 {
-                                egui::RichText::new(fmt_size(p.size_bytes))
-                                    .size(11.0)
-                                    .color(egui::Color32::from_gray(160))
-                            } else {
-                                egui::RichText::new(if p.local_ok { "未计算" } else { "—" })
-                                    .size(11.0)
-                                    .color(egui::Color32::from_gray(120))
-                            });
-                        });
-                        ui.end_row();
                         ui.label("发布版本");
                         ui.horizontal(|ui| {
                             if ui

@@ -18,7 +18,6 @@ pub enum Cmd {
     ResetToRemote(u64),
     LoadReleases,
     LoadProjectReleases(u64),
-    LoadSize(u64),
     LoadLog(u64),
     Reschedule,
     Shutdown,
@@ -233,17 +232,7 @@ pub fn check_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
     s.busy = false;
     s.last_check_at = Some(Instant::now());
     #[allow(clippy::type_complexity)]
-    let snap: Vec<(
-        u64,
-        String,
-        CheckState,
-        i64,
-        String,
-        String,
-        String,
-        String,
-        bool,
-    )> = s
+    let snap: Vec<(u64, String, CheckState, i64, String, String, String, String)> = s
         .projects
         .iter()
         .filter(|p| p.enabled)
@@ -257,7 +246,6 @@ pub fn check_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
                 p.last_error.clone(),
                 p.notified_remote_head.clone(),
                 p.notified_error.clone(),
-                p.muted,
             )
         })
         .collect();
@@ -266,21 +254,19 @@ pub fn check_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
     let mut errors: Vec<String> = Vec::new();
     let mut notify: Vec<(String, i64)> = Vec::new();
     let mut marks: Vec<(u64, String, String)> = Vec::new();
-    for (id, name, state, behind, remote_head, last_error, notified_head, notified_error, muted) in
-        snap
-    {
+    for (id, name, state, behind, remote_head, last_error, notified_head, notified_error) in snap {
         match state {
             CheckState::Behind | CheckState::Diverged => {
                 let b = behind.max(1);
                 changed.push((name.clone(), b));
-                if !muted && notified_head != remote_head {
+                if notified_head != remote_head {
                     notify.push((name.clone(), b));
                     marks.push((id, remote_head.clone(), String::new()));
                 }
             }
             CheckState::Error => {
                 errors.push(name.clone());
-                if !muted && notified_error != last_error {
+                if notified_error != last_error {
                     notify.push((name.clone(), 0));
                     marks.push((id, String::new(), last_error.clone()));
                 }
@@ -1357,63 +1343,6 @@ pub fn delete_local_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u
     ctx.request_repaint();
 }
 
-fn fmt_bytes(n: u64) -> String {
-    let mb = n as f64 / (1024.0 * 1024.0);
-    if mb >= 1024.0 {
-        format!("{:.2} GB", mb / 1024.0)
-    } else if mb >= 1.0 {
-        format!("{mb:.0} MB")
-    } else {
-        format!("{:.0} KB", n as f64 / 1024.0)
-    }
-}
-
-fn dir_size(path: &std::path::Path) -> u64 {
-    let mut total = 0u64;
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else {
-            continue;
-        };
-        for e in rd.flatten() {
-            let Ok(ft) = e.file_type() else { continue };
-            if ft.is_dir() {
-                stack.push(e.path());
-            } else if let Ok(m) = e.metadata() {
-                total += m.len();
-            }
-        }
-    }
-    total
-}
-
-/// 算一下本地目录占多大（遍历子目录，大仓库会慢几百毫秒，所以放 worker 里跑）
-pub fn load_size(store: &Store, ctx: &egui::Context, id: u64) {
-    let p = {
-        let s = store.lock().unwrap();
-        s.projects.iter().find(|x| x.id == id).cloned()
-    };
-    let Some(p) = p else { return };
-    if p.path.trim().is_empty() {
-        let mut s = store.lock().unwrap();
-        s.log(LogLevel::Warn, &p.name, "没有本地目录，算不了占用");
-        return;
-    }
-    let size = dir_size(&PathBuf::from(&p.path));
-    {
-        let mut s = store.lock().unwrap();
-        if let Some(pp) = s.projects.iter_mut().find(|x| x.id == id) {
-            pp.size_bytes = size;
-        }
-        s.log(
-            LogLevel::Info,
-            &p.name,
-            format!("本地目录占用 {}", fmt_bytes(size)),
-        );
-    }
-    ctx.request_repaint();
-}
-
 pub fn spawn(store: Store, ctx: egui::Context, saver: Saver) -> mpsc::Sender<Cmd> {
     let (tx, rx) = mpsc::channel::<Cmd>();
     std::thread::spawn(move || {
@@ -1438,7 +1367,6 @@ pub fn spawn(store: Store, ctx: egui::Context, saver: Saver) -> mpsc::Sender<Cmd
                 Ok(Cmd::ResetToRemote(id)) => reset_to_remote(&store, &ctx, &saver, id),
                 Ok(Cmd::LoadReleases) => load_releases(&store, &ctx),
                 Ok(Cmd::LoadProjectReleases(id)) => load_project_releases(&store, &ctx, id),
-                Ok(Cmd::LoadSize(id)) => load_size(&store, &ctx, id),
                 Ok(Cmd::LoadLog(id)) => load_log(&store, &ctx, id),
                 Ok(Cmd::Reschedule) => {
                     deadline = next_deadline(&store);
