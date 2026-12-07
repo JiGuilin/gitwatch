@@ -330,6 +330,49 @@ pub fn update_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
 
     mark_checking(store, id, true);
     ctx.request_repaint();
+    // Git：先看工作区干不干净，避免 pull 被 "would be overwritten" 打断
+    let mut stashed = false;
+    if p.kind == RepoKind::Git {
+        let path = PathBuf::from(&p.path);
+        let dirty = git::dirty_files(&path, &settings);
+        if !dirty.is_empty() {
+            let list = dirty.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+            if settings.auto_stash {
+                let st = git::stash_push(&path, &settings);
+                if !st.ok {
+                    let mut s = store.lock().unwrap();
+                    s.log(
+                        LogLevel::Error,
+                        &p.name,
+                        format!("自动 stash 失败: {}", git::first_line(&st.combined())),
+                    );
+                    s.busy = false;
+                    return;
+                }
+                stashed = true;
+                let mut s = store.lock().unwrap();
+                s.log(LogLevel::Info, &p.name, format!("已暂存本地改动: {list}"));
+            } else {
+                {
+                    let mut s = store.lock().unwrap();
+                    s.log(
+                        LogLevel::Warn,
+                        &p.name,
+                        format!(
+                            "本地有未提交改动，已跳过更新（{list}）。可在设置里开启「更新前自动 stash」"
+                        ),
+                    );
+                    if let Some(pp) = s.projects.iter_mut().find(|x| x.id == id) {
+                        pp.last_error = format!("本地改动未提交：{list}");
+                    }
+                    s.busy = false;
+                }
+                ctx.request_repaint();
+                return;
+            }
+        }
+    }
+
     let out = match p.kind {
         RepoKind::Svn => crate::svn::update(&p, &settings),
         RepoKind::Git => git::pull_project(&p, &settings),
@@ -362,6 +405,23 @@ pub fn update_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
             }
         }
         s.busy = false;
+    }
+    if stashed {
+        let path = PathBuf::from(&p.path);
+        let pop = git::stash_pop(&path, &settings);
+        let mut s = store.lock().unwrap();
+        if pop.ok {
+            s.log(LogLevel::Ok, &p.name, "已恢复暂存的本地改动");
+        } else {
+            s.log(
+                LogLevel::Error,
+                &p.name,
+                format!(
+                    "暂存内容恢复失败，请手动 git stash pop：{}",
+                    git::first_line(&pop.combined())
+                ),
+            );
+        }
     }
     ctx.request_repaint();
 

@@ -17,6 +17,11 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let has = |name: &str| args.iter().any(|a| a == name);
 
+    if let Some(i) = args.iter().position(|a| a == "--update") {
+        let key = args.get(i + 1).cloned().unwrap_or_default();
+        return update_command(&key);
+    }
+
     if let Some(i) = args.iter().position(|a| a == "--log") {
         let key = args.get(i + 1).cloned().unwrap_or_default();
         return log_command(&key);
@@ -41,6 +46,7 @@ fn main() -> anyhow::Result<()> {
         println!("  --selftest   自检（不检查网络）");
         println!("  --scan <dir> 扫描目录下所有 git 仓库并打印（不写入配置）");
         println!("  --log <名称> 打印某个项目最近的提交/版本日志");
+        println!("  --update <名称> 立即更新该项目（与界面上「更新」等价）");
         return Ok(());
     }
 
@@ -116,6 +122,60 @@ fn selftest() -> anyhow::Result<()> {
     })?;
     println!("配置回写   : OK");
     println!("自检完成");
+    Ok(())
+}
+
+fn update_command(key: &str) -> anyhow::Result<()> {
+    let cfg = config::load();
+    let p = cfg
+        .projects
+        .iter()
+        .find(|p| p.name == key || p.id.to_string() == key)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("找不到项目 {key}"))?;
+    let s = cfg.settings.clone();
+    let path = std::path::PathBuf::from(&p.path);
+
+    if p.kind == model::RepoKind::Svn {
+        let out = svn::update(&p, &s);
+        println!(
+            "{}",
+            if out.ok {
+                "svn update 成功"
+            } else {
+                "svn update 失败"
+            }
+        );
+        println!("{}", out.combined());
+        return Ok(());
+    }
+
+    let dirty = git::dirty_files(&path, &s);
+    let mut stashed = false;
+    if !dirty.is_empty() {
+        let list = dirty.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+        if s.auto_stash {
+            let st = git::stash_push(&path, &s);
+            if !st.ok {
+                anyhow::bail!("自动 stash 失败: {}", git::first_line(&st.combined()));
+            }
+            stashed = true;
+            println!("已暂存本地改动: {list}");
+        } else {
+            println!("本地有未提交改动，已跳过更新: {list}");
+            return Ok(());
+        }
+    }
+    let out = git::pull_project(&p, &s);
+    println!("pull {}", if out.ok { "成功" } else { "失败" });
+    let text = out.combined();
+    if !text.trim().is_empty() {
+        println!("{text}");
+    }
+    if stashed {
+        let pop = git::stash_pop(&path, &s);
+        println!("恢复暂存: {}", if pop.ok { "成功" } else { "失败" });
+    }
     Ok(())
 }
 

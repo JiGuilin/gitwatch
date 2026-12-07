@@ -1247,6 +1247,12 @@ impl App {
                                         .desired_width(220.0),
                                 );
                                 ui.end_row();
+                                ui.label("本地改动");
+                                ui.checkbox(
+                                    &mut self.draft.auto_stash,
+                                    "更新前自动 stash（pull 后自动 pop）",
+                                );
+                                ui.end_row();
                                 ui.label("忽略 git 代理");
                                 ui.checkbox(
                                     &mut self.draft.bypass_proxy,

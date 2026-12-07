@@ -150,6 +150,8 @@ pub struct Settings {
     pub git_timeout_secs: u64,
     pub fetch_extra_args: String,
     pub pull_mode: PullMode,
+    /// 更新前自动 stash 本地未提交改动
+    pub auto_stash: bool,
     pub bypass_proxy: bool,
     pub mirror_prefix: String,
 
@@ -181,6 +183,7 @@ impl Default for Settings {
             git_timeout_secs: 180,
             fetch_extra_args: "--prune".into(),
             pull_mode: PullMode::FastForward,
+            auto_stash: false,
             bypass_proxy: true,
             mirror_prefix: String::new(),
             font_path: String::new(),

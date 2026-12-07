@@ -449,6 +449,52 @@ pub fn check_remote(project: &Project, s: &Settings) -> CheckResult {
     res
 }
 
+/// 工作区里未提交的改动（porcelain 第一列/第二列都算）
+pub fn dirty_files(path: &Path, s: &Settings) -> Vec<String> {
+    let out = run_git(
+        Some(path),
+        &git_args(s, &["status", "--porcelain"]),
+        timeout_of(s),
+    );
+    if !out.ok {
+        return Vec::new();
+    }
+    out.stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let t = l.trim_end();
+            if t.len() > 3 {
+                t[3..].to_string()
+            } else {
+                t.to_string()
+            }
+        })
+        .take(20)
+        .collect()
+}
+
+pub fn stash_push(path: &Path, s: &Settings) -> GitOut {
+    run_git(
+        Some(path),
+        &git_args(
+            s,
+            &[
+                "stash",
+                "push",
+                "--include-untracked",
+                "-m",
+                "gitwatch: 更新前自动暂存",
+            ],
+        ),
+        timeout_of(s),
+    )
+}
+
+pub fn stash_pop(path: &Path, s: &Settings) -> GitOut {
+    run_git(Some(path), &git_args(s, &["stash", "pop"]), timeout_of(s))
+}
+
 pub fn pull_project(project: &Project, s: &Settings) -> GitOut {
     let path = std::path::PathBuf::from(&project.path);
     let mut branch = project.branch.clone();
