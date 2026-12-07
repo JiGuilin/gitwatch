@@ -20,6 +20,8 @@ pub struct App {
     draft: Settings,
     selected: Option<u64>,
     filter: String,
+    /// 当前选中的标签（空 = 不限）
+    tag_filter: String,
     kind_filter: u8,
     last_selected: Option<u64>,
     log_filter: String,
@@ -295,6 +297,7 @@ impl App {
             draft,
             selected: None,
             filter: String::new(),
+            tag_filter: String::new(),
             kind_filter: 0,
             last_selected: None,
             log_filter: String::new(),
@@ -569,6 +572,14 @@ impl App {
 
     /// 列表可见性：关键字 + 类型 + 状态。点击时的范围选择也走这套规则
     fn project_visible(&self, p: &Project, f: &str) -> bool {
+        if !self.tag_filter.is_empty()
+            && !p
+                .tags
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(&self.tag_filter))
+        {
+            return false;
+        }
         if !f.is_empty()
             && !p.name.to_lowercase().contains(f)
             && !p.path.to_lowercase().contains(f)
@@ -1074,6 +1085,34 @@ impl eframe::App for App {
                         });
                     }
                 });
+                // 标签快捷切换：只列出项目里真的用到的标签
+                let mut tags: Vec<String> = Vec::new();
+                for p in projects.iter() {
+                    for t in p.tags.iter() {
+                        if !t.is_empty() && !tags.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                            tags.push(t.clone());
+                        }
+                    }
+                }
+                if !tags.is_empty() {
+                    tags.sort_by_key(|t| t.to_lowercase());
+                    ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .selectable_label(self.tag_filter.is_empty(), "全部")
+                            .on_hover_text("不限标签")
+                            .clicked()
+                        {
+                            self.tag_filter.clear();
+                        }
+                        for t in tags {
+                            let on = self.tag_filter.eq_ignore_ascii_case(&t);
+                            if ui.selectable_label(on, &t).clicked() {
+                                self.tag_filter = if on { String::new() } else { t.clone() };
+                            }
+                        }
+                    });
+                }
                 if !self.multi.is_empty() {
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
