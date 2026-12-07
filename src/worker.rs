@@ -329,6 +329,8 @@ pub fn spawn(store: Store, ctx: egui::Context, saver: Saver) -> mpsc::Sender<Cmd
             let now = Instant::now();
             let wait = deadline.saturating_duration_since(now);
             let tick = wait.min(Duration::from_millis(800));
+            // 主窗口隐藏时 eframe 不会自发跑帧，这里定期唤醒，保证托盘菜单能被处理
+            ctx.request_repaint();
             match rx.recv_timeout(tick) {
                 Ok(Cmd::CheckAll) => {
                     check_all(&store, &ctx, &saver);

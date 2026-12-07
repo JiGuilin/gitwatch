@@ -33,6 +33,7 @@ pub struct App {
     pending_hide: bool,
     git_ver: String,
     inited: bool,
+    quitting: bool,
 }
 
 fn install_fonts(ctx: &egui::Context, override_path: &str) {
@@ -203,6 +204,7 @@ impl App {
             pending_hide: background,
             git_ver,
             inited: false,
+            quitting: false,
         };
         app.draft.autostart = registry_autostart;
         {
@@ -461,6 +463,13 @@ impl App {
             });
         }
 
+        if self.quitting {
+            self.save_now();
+            let _ = self.tx.send(Cmd::Shutdown);
+            self.tray = None;
+            std::process::exit(0);
+        }
+
         if ctx.input(|i| i.viewport().close_requested()) {
             let can_hide = self.tray.is_some();
             match self.draft.on_close {
@@ -488,7 +497,8 @@ impl App {
                 crate::tray::Action::Quit => {
                     self.save_now();
                     let _ = self.tx.send(Cmd::Shutdown);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.tray = None;
+                    std::process::exit(0);
                 }
             }
         }
@@ -509,9 +519,13 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// 隐藏到托盘时 eframe 不跑界面帧，但仍然调用 logic()，托盘菜单就在这里处理
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.pump(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.pump(&ctx);
         self.handle_drops(&ctx);
         ctx.set_visuals(if self.draft.dark {
             egui::Visuals::dark()
