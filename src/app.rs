@@ -970,11 +970,15 @@ impl eframe::App for App {
                             } else {
                                 row.visuals().text_color()
                             };
-                            row.add_sized(
-                                [name_w, 16.0],
-                                egui::Label::new(egui::RichText::new(title).color(title_color))
-                                    .truncate(),
-                            );
+                            // 用 scope + set_max_width 限定宽度：add_sized 内部是居中布局，
+                            // 会把名字画在框中间，这里保持左对齐并截断超长名字
+                            row.scope(|ui| {
+                                ui.set_max_width(name_w);
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(title).color(title_color))
+                                        .truncate(),
+                                );
+                            });
                             row.label(egui::RichText::new(tag).size(9.0).color(tag_color));
                             if let Some(star) = star_text {
                                 row.label(
