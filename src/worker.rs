@@ -462,10 +462,18 @@ pub fn load_log(store: &Store, ctx: &egui::Context, id: u64) {
     let limit = 20usize;
     let lines = match p.kind {
         RepoKind::Svn => {
-            let target = if p.has_local() {
-                p.path.clone()
-            } else {
+            // 优先用远程 URL：能看到还没 update 下来的新版本
+            let target = if !p.url.trim().is_empty() {
                 p.url.clone()
+            } else if p.has_local() {
+                let u = crate::svn::working_copy_url(&PathBuf::from(&p.path), &settings);
+                if u.is_empty() {
+                    p.path.clone()
+                } else {
+                    u
+                }
+            } else {
+                String::new()
             };
             if target.is_empty() {
                 vec!["（没有可读取的地址）".to_string()]

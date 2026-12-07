@@ -17,6 +17,11 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let has = |name: &str| args.iter().any(|a| a == name);
 
+    if let Some(i) = args.iter().position(|a| a == "--log") {
+        let key = args.get(i + 1).cloned().unwrap_or_default();
+        return log_command(&key);
+    }
+
     if let Some(i) = args.iter().position(|a| a == "--scan") {
         let dir = args.get(i + 1).cloned().unwrap_or_else(|| ".".to_string());
         return scan_command(&dir);
@@ -35,6 +40,7 @@ fn main() -> anyhow::Result<()> {
         println!("  --check      无界面检查一遍所有项目并打印结果");
         println!("  --selftest   自检（不检查网络）");
         println!("  --scan <dir> 扫描目录下所有 git 仓库并打印（不写入配置）");
+        println!("  --log <名称> 打印某个项目最近的提交/版本日志");
         return Ok(());
     }
 
@@ -110,6 +116,56 @@ fn selftest() -> anyhow::Result<()> {
     })?;
     println!("配置回写   : OK");
     println!("自检完成");
+    Ok(())
+}
+
+fn log_command(key: &str) -> anyhow::Result<()> {
+    let cfg = config::load();
+    let p = cfg
+        .projects
+        .iter()
+        .find(|p| p.name == key || p.id.to_string() == key)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("找不到项目 {key}"))?;
+    let s = cfg.settings.clone();
+    let lines = match p.kind {
+        model::RepoKind::Svn => {
+            let target = if !p.url.trim().is_empty() {
+                p.url.clone()
+            } else if p.has_local() {
+                svn::working_copy_url(&std::path::PathBuf::from(&p.path), &s)
+            } else {
+                String::new()
+            };
+            if target.is_empty() {
+                vec!["没有可读取的地址".to_string()]
+            } else {
+                svn::recent_log(&target, 10, &s)
+            }
+        }
+        model::RepoKind::Git => {
+            if !p.has_local() {
+                vec!["仅 URL 跟踪，读不到提交信息".to_string()]
+            } else {
+                let path = std::path::PathBuf::from(&p.path);
+                let branch = if p.branch.is_empty() {
+                    git::current_branch(&path, &s).unwrap_or_default()
+                } else {
+                    p.branch.clone()
+                };
+                let range = if p.behind > 0 && !branch.is_empty() {
+                    Some(format!("HEAD..origin/{branch}"))
+                } else {
+                    None
+                };
+                git::recent_commits(&path, range.as_deref(), 10, &s)
+            }
+        }
+    };
+    println!("{} 最近日志：", p.name);
+    for l in lines {
+        println!("  {l}");
+    }
     Ok(())
 }
 

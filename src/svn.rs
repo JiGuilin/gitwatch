@@ -160,12 +160,17 @@ pub fn recent_log(target: &str, limit: usize, s: &Settings) -> Vec<String> {
         if parts.len() >= 3 {
             let date = parts[2].split('(').next().unwrap_or("").trim();
             let date = date.split('.').next().unwrap_or(date).trim();
-            lines.push(format!("{} | {} | {}", parts[0], parts[1], date));
+            let short: String = date.chars().take(16).collect();
+            lines.push(format!("{} | {} | {}", parts[0], parts[1], short.trim()));
         } else {
             lines.push(t.to_string());
         }
     }
     lines
+}
+
+pub fn working_copy_url(path: &PathBuf, s: &Settings) -> String {
+    show_item(Some(path), "url", None, s)
 }
 
 pub fn update(project: &Project, s: &Settings) -> GitOut {
