@@ -264,6 +264,9 @@ pub struct Project {
     /// 仅运行时使用：未提交改动的文件数（0 = 没有或没查）
     #[serde(skip)]
     pub dirty: usize,
+    /// 仅运行时使用：读到的发布版本列表
+    #[serde(skip)]
+    pub releases: Vec<ReleaseInfo>,
 }
 
 impl Default for Project {
@@ -295,6 +298,7 @@ impl Default for Project {
             local_ok: false,
             stars_failed_at: String::new(),
             dirty: 0,
+            releases: Vec::new(),
         }
     }
 }

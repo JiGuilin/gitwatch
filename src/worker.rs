@@ -17,6 +17,7 @@ pub enum Cmd {
     LoadStarsAll,
     ResetToRemote(u64),
     LoadReleases,
+    LoadProjectReleases(u64),
     LoadLog(u64),
     Reschedule,
     Shutdown,
@@ -614,8 +615,8 @@ pub fn load_log(store: &Store, ctx: &egui::Context, id: u64) {
     ctx.request_repaint();
 }
 
-/// 把仓库地址换算成能查 Star 数的 API 地址（只认 GitHub / Gitee / GitLab）
-pub fn star_api_url(url: &str) -> Option<String> {
+/// 把仓库地址拆成 (host, 路径段)；GitHub / Gitee / GitLab 都走这套
+fn repo_parts(url: &str) -> Option<(String, Vec<String>)> {
     let u = url.trim();
     if u.is_empty() {
         return None;
@@ -634,15 +635,19 @@ pub fn star_api_url(url: &str) -> Option<String> {
     };
     let mut parts = normalized.split('/').filter(|s| !s.is_empty());
     let host = parts.next()?.to_lowercase();
-    let rest: Vec<&str> = parts.collect();
-    if rest.len() < 2 {
+    let segs: Vec<String> = parts
+        .map(|s| s.trim_end_matches(".git").to_string())
+        .collect();
+    if segs.len() < 2 || segs[0].is_empty() || segs[1].is_empty() {
         return None;
     }
-    let owner = rest[0];
-    let repo = rest[1].trim_end_matches(".git");
-    if owner.is_empty() || repo.is_empty() {
-        return None;
-    }
+    Some((host, segs))
+}
+
+/// 查 Star 数的 API 地址（只认 GitHub / Gitee / GitLab）
+pub fn star_api_url(url: &str) -> Option<String> {
+    let (host, segs) = repo_parts(url)?;
+    let (owner, repo) = (&segs[0], &segs[1]);
     match host.as_str() {
         "github.com" | "www.github.com" => {
             Some(format!("https://api.github.com/repos/{owner}/{repo}"))
@@ -651,18 +656,113 @@ pub fn star_api_url(url: &str) -> Option<String> {
             Some(format!("https://gitee.com/api/v5/repos/{owner}/{repo}"))
         }
         // GitLab 有子组：owner/sub/repo 整段才算项目路径
+        "gitlab.com" | "www.gitlab.com" => Some(format!(
+            "https://gitlab.com/api/v4/projects/{}",
+            segs.join("%2F")
+        )),
+        _ => None,
+    }
+}
+
+/// 发布列表 / 标签列表的接口地址；发布为空时用标签兜底
+fn release_urls(url: &str) -> Option<(String, String)> {
+    let (host, segs) = repo_parts(url)?;
+    let (owner, repo) = (&segs[0], &segs[1]);
+    match host.as_str() {
+        "github.com" | "www.github.com" => Some((
+            format!("https://api.github.com/repos/{owner}/{repo}/releases?per_page=30"),
+            format!("https://api.github.com/repos/{owner}/{repo}/tags?per_page=30"),
+        )),
+        "gitee.com" | "www.gitee.com" => Some((
+            format!("https://gitee.com/api/v5/repos/{owner}/{repo}/releases?per_page=30"),
+            format!("https://gitee.com/api/v5/repos/{owner}/{repo}/tags?per_page=30"),
+        )),
         "gitlab.com" | "www.gitlab.com" => {
-            let mut path: Vec<&str> = rest.clone();
-            if let Some(last) = path.pop() {
-                path.push(last.trim_end_matches(".git"));
-            }
-            Some(format!(
-                "https://gitlab.com/api/v4/projects/{}",
-                path.join("%2F")
+            let p = segs.join("%2F");
+            Some((
+                format!("https://gitlab.com/api/v4/projects/{p}/releases"),
+                format!("https://gitlab.com/api/v4/projects/{p}/repository/tags"),
             ))
         }
         _ => None,
     }
+}
+
+/// 只有标签没有发布时：拿 tag 名和 zip 包地址
+fn parse_tags(v: &serde_json::Value) -> Vec<ReleaseInfo> {
+    let Some(arr) = v.as_array() else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|t| {
+            let tag = t.get("name").and_then(|x| x.as_str())?.to_string();
+            if tag.is_empty() {
+                return None;
+            }
+            Some(ReleaseInfo {
+                tag,
+                name: String::new(),
+                published: String::new(),
+                url: t
+                    .get("zipball_url")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                size: 0,
+                prerelease: false,
+            })
+        })
+        .collect()
+}
+
+/// 读某个项目自己的发布列表（GitHub / Gitee / GitLab）
+pub fn load_project_releases(store: &Store, ctx: &egui::Context, id: u64) {
+    let p = {
+        let s = store.lock().unwrap();
+        s.projects.iter().find(|x| x.id == id).cloned()
+    };
+    let Some(p) = p else { return };
+    let Some((rel_api, tag_api)) = release_urls(&p.url) else {
+        let mut s = store.lock().unwrap();
+        s.log(
+            LogLevel::Warn,
+            &p.name,
+            "只看得了 GitHub / Gitee / GitLab 的版本列表",
+        );
+        return;
+    };
+    let mut list = Vec::new();
+    let mut err = String::new();
+    match fetch_json(&rel_api) {
+        Ok(v) => list = parse_releases(&v),
+        Err(e) => err = e,
+    }
+    if list.is_empty() {
+        if let Ok(v) = fetch_json(&tag_api) {
+            list = parse_tags(&v);
+        }
+    }
+    {
+        let mut s = store.lock().unwrap();
+        if let Some(pp) = s.projects.iter_mut().find(|x| x.id == id) {
+            pp.releases = list.clone();
+        }
+        if list.is_empty() {
+            let why = if err.is_empty() {
+                "没有发布也没有标签".to_string()
+            } else {
+                err
+            };
+            s.log(LogLevel::Warn, &p.name, format!("版本列表为空：{why}"));
+        } else {
+            s.log(
+                LogLevel::Info,
+                &p.name,
+                format!("读取到 {} 个版本", list.len()),
+            );
+        }
+    }
+    ctx.request_repaint();
 }
 
 const RELEASES_API: &str = "https://api.github.com/repos/JiGuilin/gitwatch/releases?per_page=20";
@@ -733,6 +833,8 @@ fn parse_releases(v: &serde_json::Value) -> Vec<ReleaseInfo> {
                 .to_string(),
             published: r
                 .get("published_at")
+                .or_else(|| r.get("released_at"))
+                .or_else(|| r.get("created_at"))
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .chars()
@@ -1194,6 +1296,7 @@ pub fn spawn(store: Store, ctx: egui::Context, saver: Saver) -> mpsc::Sender<Cmd
                 Ok(Cmd::LoadStarsAll) => stars_all(&store, &ctx, &saver),
                 Ok(Cmd::ResetToRemote(id)) => reset_to_remote(&store, &ctx, &saver, id),
                 Ok(Cmd::LoadReleases) => load_releases(&store, &ctx),
+                Ok(Cmd::LoadProjectReleases(id)) => load_project_releases(&store, &ctx, id),
                 Ok(Cmd::LoadLog(id)) => load_log(&store, &ctx, id),
                 Ok(Cmd::Reschedule) => {
                     deadline = next_deadline(&store);
@@ -1253,6 +1356,31 @@ mod tests {
         );
         assert!(star_api_url("https://example.com/o/r").is_none());
         assert!(star_api_url("").is_none());
+    }
+
+    #[test]
+    fn release_urls_follow_the_host_and_gitlab_subgroups() {
+        let (rel, tags) = release_urls("https://github.com/o/r.git").unwrap();
+        assert_eq!(rel, "https://api.github.com/repos/o/r/releases?per_page=30");
+        assert_eq!(tags, "https://api.github.com/repos/o/r/tags?per_page=30");
+        let (rel, _) = release_urls("https://gitlab.com/o/sub/r").unwrap();
+        assert_eq!(
+            rel,
+            "https://gitlab.com/api/v4/projects/o%2Fsub%2Fr/releases"
+        );
+        assert!(release_urls("https://example.com/o/r").is_none());
+    }
+
+    #[test]
+    fn parse_tags_falls_back_to_names_and_zipballs() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"[{"name":"v1.2.0","zipball_url":"https://x/z.zip"},{"name":""}]"#,
+        )
+        .unwrap();
+        let list = parse_tags(&v);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].tag, "v1.2.0");
+        assert_eq!(list[0].url, "https://x/z.zip");
     }
 
     #[test]
