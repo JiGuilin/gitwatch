@@ -837,12 +837,8 @@ impl eframe::App for App {
                     self.logo.id(),
                     egui::vec2(22.0, 22.0),
                 )));
-                ui.heading("GitWatch");
-                ui.label(
-                    egui::RichText::new("仓库更新监视")
-                        .size(12.0)
-                        .color(egui::Color32::from_gray(150)),
-                );
+                ui.heading("GitWatch")
+                    .on_hover_text("仓库更新监视 · 关闭窗口后仍在托盘运行");
                 ui.separator();
                 if ui.button("＋ 添加项目").clicked() {
                     self.show_add = true;
@@ -881,7 +877,7 @@ impl eframe::App for App {
                     } else {
                         match last_check {
                             None => "尚未检查".to_string(),
-                            Some(t) => format!("{} 秒前检查", t.elapsed().as_secs()),
+                            Some(t) => fmt_ago(t.elapsed().as_secs()),
                         }
                     };
                     if self.draft.interval_minutes > 0 {
@@ -893,7 +889,7 @@ impl eframe::App for App {
                             .interval_minutes
                             .saturating_mul(60)
                             .saturating_sub(elapsed);
-                        status.push_str(&format!(" · 约 {} 分后再查", remain / 60));
+                        status.push_str(&format!(" · {}", fmt_wait(remain)));
                     }
                     if let Some((done, total)) = stars_progress {
                         status.push_str(&format!(" · Star {done}/{total}"));
@@ -1146,7 +1142,12 @@ impl eframe::App for App {
                                 }
                             });
                             // 状态文字单独占右侧一块，长名字只会被截断，压不到状态
-                            let (status_text, status_color) = if p.checking {
+                            // 「已是最新」重复几十行却没信息量，安静的项目不占右侧宽度
+                            let quiet =
+                                !p.checking && p.state == CheckState::UpToDate && p.dirty == 0;
+                            let (status_text, status_color) = if quiet {
+                                (String::new(), egui::Color32::TRANSPARENT)
+                            } else if p.checking {
                                 (
                                     "正在检查…".to_string(),
                                     egui::Color32::from_rgb(122, 170, 247),
@@ -1161,8 +1162,12 @@ impl eframe::App for App {
                             } else {
                                 (p.state.label().to_string(), p.state.color())
                             };
-                            let status_w = (text_width(ui, &status_text, 11.0) + 4.0)
-                                .min(row_rect.width() * 0.4);
+                            let status_w = if status_text.is_empty() {
+                                0.0
+                            } else {
+                                (text_width(ui, &status_text, 11.0) + 4.0)
+                                    .min(row_rect.width() * 0.4)
+                            };
                             let mut tail = ui.new_child(
                                 egui::UiBuilder::new()
                                     .max_rect(egui::Rect::from_min_max(
@@ -1175,11 +1180,13 @@ impl eframe::App for App {
                                     .layout(egui::Layout::right_to_left(egui::Align::Center)),
                             );
                             tail.style_mut().interaction.selectable_labels = false;
-                            tail.label(
-                                egui::RichText::new(status_text)
-                                    .size(11.0)
-                                    .color(status_color),
-                            );
+                            if !status_text.is_empty() {
+                                tail.label(
+                                    egui::RichText::new(status_text)
+                                        .size(11.0)
+                                        .color(status_color),
+                                );
+                            }
 
                             let mut row = ui.new_child(
                                 egui::UiBuilder::new()
@@ -1208,11 +1215,11 @@ impl eframe::App for App {
                                 );
                             }
                             let kind = p.kind_label();
-                            let (tag, tag_color) = if is_local {
-                                (
-                                    format!("本地·{kind}"),
-                                    egui::Color32::from_rgb(96, 176, 128),
-                                )
+                            // 本地 Git 占绝大多数，标签省掉，宽度让给名字；SVN / URL / 无效才提示
+                            let (tag, tag_color) = if is_local && kind == "SVN" {
+                                ("SVN".to_string(), egui::Color32::from_rgb(96, 176, 128))
+                            } else if is_local {
+                                (String::new(), egui::Color32::TRANSPARENT)
                             } else if !p.url.is_empty() {
                                 (
                                     format!("URL·{kind}"),
@@ -1227,7 +1234,11 @@ impl eframe::App for App {
                                 None
                             };
                             // 先量出副标签的宽度，剩下的宽度才留给名字
-                            let tag_w = text_width(&row, &tag, 9.0) + 8.0;
+                            let tag_w = if tag.is_empty() {
+                                0.0
+                            } else {
+                                text_width(&row, &tag, 9.0) + 8.0
+                            };
                             let star_w = star_text
                                 .as_ref()
                                 .map(|s| text_width(&row, s, 9.0) + 8.0)
@@ -1252,7 +1263,9 @@ impl eframe::App for App {
                                         .truncate(),
                                 );
                             });
-                            row.label(egui::RichText::new(tag).size(9.0).color(tag_color));
+                            if !tag.is_empty() {
+                                row.label(egui::RichText::new(tag).size(9.0).color(tag_color));
+                            }
                             if let Some(star) = star_text {
                                 row.label(
                                     egui::RichText::new(star)
@@ -1457,9 +1470,11 @@ impl eframe::App for App {
                             }
                         });
                         ui.end_row();
-                        ui.label("本地目录");
-                        ui.label(if p.path.is_empty() { "—（尚未克隆）" } else { p.path.as_str() });
-                        ui.end_row();
+                        if !p.path.is_empty() {
+                            ui.label("本地目录");
+                            ui.label(p.path.as_str());
+                            ui.end_row();
+                        }
                         ui.label("分支");
                         ui.label(if p.branch.is_empty() { "自动" } else { p.branch.as_str() });
                         ui.end_row();
@@ -1521,20 +1536,16 @@ impl eframe::App for App {
                             if rh.is_empty() { "—".to_string() } else { rh }
                         ));
                         ui.end_row();
-                        ui.label("远程最新提交");
-                        ui.label(if p.remote_time.is_empty() {
-                            "—".to_string()
-                        } else {
-                            p.remote_time.clone()
-                        });
-                        ui.end_row();
-                        ui.label("最后更新");
-                        ui.label(if p.last_update.is_empty() {
-                            "从未".to_string()
-                        } else {
-                            p.last_update.clone()
-                        });
-                        ui.end_row();
+                        if !p.remote_time.is_empty() {
+                            ui.label("远程最新提交");
+                            ui.label(p.remote_time.clone());
+                            ui.end_row();
+                        }
+                        if !p.last_update.is_empty() {
+                            ui.label("最后更新");
+                            ui.label(p.last_update.clone());
+                            ui.end_row();
+                        }
                         ui.label("最近检查");
                         ui.label(if p.last_check.is_empty() { "从未" } else { p.last_check.as_str() });
                         ui.end_row();
@@ -1563,34 +1574,28 @@ impl eframe::App for App {
                             self.save_now();
                         }
                         let can_update = p.local_ok;
-                        if ui
-                            .add_enabled(!busy && can_update, egui::Button::new("更新（git pull）"))
-                            .clicked()
-                        {
-                            let _ = self.tx.send(Cmd::Update(p.id));
-                        }
                         let can_clone = p.path.trim().is_empty() && !p.url.is_empty();
-                        if ui
-                            .add_enabled(!busy && can_clone, egui::Button::new("克隆到本地"))
-                            .on_hover_text("把这个 URL 跟踪项目克隆成本地工作副本")
-                            .on_disabled_hover_text(if p.path.trim().is_empty() {
-                                "这个项目没有可用的远程地址"
-                            } else if p.local_ok {
-                                "本地项目已有工作副本，无需再克隆"
-                            } else {
-                                "本地项目目录不可用；要重新克隆请先移除这个项目"
-                            })
-                            .clicked()
+                        // 只显示当下真能用的动作，别摆一排灰按钮
+                        if can_update {
+                            if ui
+                                .add_enabled(!busy, egui::Button::new("更新（git pull）"))
+                                .clicked()
+                            {
+                                let _ = self.tx.send(Cmd::Update(p.id));
+                            }
+                            if ui.button("打开目录").clicked() {
+                                let _ = open::that(&p.path);
+                            }
+                        }
+                        if can_clone
+                            && ui
+                                .add_enabled(!busy, egui::Button::new("克隆到本地"))
+                                .on_hover_text("把这个 URL 跟踪项目克隆成本地工作副本")
+                                .clicked()
                         {
                             let _ = self.tx.send(Cmd::CloneRemote(p.id));
                         }
-                        if ui.add_enabled(can_update, egui::Button::new("打开目录")).clicked() {
-                            let _ = open::that(&p.path);
-                        }
-                        if ui
-                            .add_enabled(p.url.starts_with("http"), egui::Button::new("打开网页"))
-                            .clicked()
-                        {
+                        if p.url.starts_with("http") && ui.button("打开网页").clicked() {
                             let _ = open::that(&p.url);
                         }
                         if ui.button("移除").clicked() {
@@ -1780,6 +1785,24 @@ fn sort_projects(list: &mut [Project], mode: u8, desc: bool) {
     };
     // 置顶项永远在最前；同一组内按所选规则排（sort_by 稳定，默认顺序不会被搅乱）
     list.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| key(a, b)));
+}
+
+fn fmt_ago(secs: u64) -> String {
+    if secs < 90 {
+        format!("{secs} 秒前检查")
+    } else if secs < 5400 {
+        format!("{} 分钟前检查", secs / 60)
+    } else {
+        format!("{} 小时前检查", secs / 3600)
+    }
+}
+
+fn fmt_wait(secs: u32) -> String {
+    if secs >= 7200 {
+        format!("约 {} 小时后再查", secs / 3600)
+    } else {
+        format!("约 {} 分后再查", secs / 60)
+    }
 }
 
 fn fmt_size(bytes: u64) -> String {
