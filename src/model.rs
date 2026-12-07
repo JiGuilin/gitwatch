@@ -415,6 +415,8 @@ pub struct Shared {
     pub stars_progress: Option<(usize, usize)>,
     /// 已读取的发布列表（仅运行时）
     pub releases: Vec<ReleaseInfo>,
+    /// 每写一条日志加一：日志环形缓冲满员后长度不再变化，界面靠它判断要不要重建快照
+    pub logs_seq: u64,
 }
 
 impl Shared {
@@ -427,6 +429,7 @@ impl Shared {
         };
         crate::logging::append_file(&entry);
         self.logs.push(entry);
+        self.logs_seq = self.logs_seq.wrapping_add(1);
         let cap = self.settings.max_logs.max(100);
         if self.logs.len() > cap {
             let drop_n = self.logs.len() - cap;

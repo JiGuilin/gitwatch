@@ -20,6 +20,9 @@ pub struct App {
     draft: Settings,
     selected: Option<u64>,
     filter: String,
+    /// 日志面板的快照，只在有新日志时重建
+    logs_cache: Vec<LogEntry>,
+    logs_seq: u64,
     /// 当前选中的标签（空 = 不限）
     tag_filter: String,
     kind_filter: u8,
@@ -242,6 +245,7 @@ impl App {
             busy: false,
             last_check_at: None,
             stars_progress: None,
+            logs_seq: 0,
             releases: Vec::new(),
         }));
         let store_for_save = shared.clone();
@@ -297,6 +301,8 @@ impl App {
             draft,
             selected: None,
             filter: String::new(),
+            logs_cache: Vec::new(),
+            logs_seq: u64::MAX,
             tag_filter: String::new(),
             kind_filter: 0,
             last_selected: None,
@@ -892,17 +898,26 @@ impl eframe::App for App {
             0
         };
 
-        let (mut projects, busy, logs, last_check, stars_progress) = {
+        let (mut projects, busy, last_check, stars_progress) = {
             let s = self.shared.lock().unwrap();
             (
                 s.projects.clone(),
                 s.busy,
-                // 面板最多显示 500 条，别每帧把整份日志（上限 2000 条）复制一遍
-                s.logs[s.logs.len().saturating_sub(500)..].to_vec(),
                 s.last_check_at,
                 s.stars_progress,
             )
         };
+        // 日志面板最多 500 条：只有真的多了日志才重建快照，然后借出去用完再放回
+        {
+            let s = self.shared.lock().unwrap();
+            if s.logs_seq != self.logs_seq {
+                self.logs_cache.clear();
+                self.logs_cache
+                    .extend(s.logs[s.logs.len().saturating_sub(500)..].iter().cloned());
+                self.logs_seq = s.logs_seq;
+            }
+        }
+        let logs = std::mem::take(&mut self.logs_cache);
         sort_projects(&mut projects, self.draft.sort_mode, self.draft.sort_desc);
         if step != 0 {
             let f = self.filter.trim().to_lowercase();
@@ -1438,7 +1453,11 @@ impl eframe::App for App {
                         let _ = open::that(crate::logging::log_file_path());
                     }
                     if ui.button("清空").clicked() {
-                        self.shared.lock().unwrap().logs.clear();
+                        {
+                            let mut s = self.shared.lock().unwrap();
+                            s.logs.clear();
+                            s.logs_seq = s.logs_seq.wrapping_add(1);
+                        }
                     }
                     ui.separator();
                     egui::ComboBox::from_id_salt("log_level")
@@ -1849,6 +1868,8 @@ impl eframe::App for App {
             }
         });
 
+        self.logs_cache = logs;
+
         self.settings_window(&ctx);
         self.add_window(&ctx);
         self.delete_window(&ctx);
@@ -1876,14 +1897,6 @@ fn sort_label(mode: u8) -> &'static str {
 
 /// 排序项目列表；没有值的（从未检查、没读到 Star）永远垫底，方向只影响有值的项
 fn sort_projects(list: &mut [Project], mode: u8, desc: bool) {
-    fn norm(s: &str) -> Option<String> {
-        let t = s.trim();
-        if t.is_empty() {
-            None
-        } else {
-            Some(t.to_lowercase())
-        }
-    }
     fn cmp_opt<T: Ord>(a: Option<T>, b: Option<T>, desc: bool) -> std::cmp::Ordering {
         use std::cmp::Ordering;
         match (a, b) {
@@ -1901,15 +1914,15 @@ fn sort_projects(list: &mut [Project], mode: u8, desc: bool) {
     }
     let key = |a: &Project, b: &Project| -> std::cmp::Ordering {
         match mode {
-            1 => cmp_opt(norm(&a.name), norm(&b.name), desc),
-            2 => cmp_opt(norm(&a.remote_time), norm(&b.remote_time), desc),
+            1 => cmp_text_opt(&a.name, &b.name, desc),
+            2 => cmp_text_opt(&a.remote_time, &b.remote_time, desc),
             3 => cmp_opt(
                 (a.stars > 0).then_some(a.stars),
                 (b.stars > 0).then_some(b.stars),
                 desc,
             ),
             4 => cmp_opt(Some(a.behind), Some(b.behind), desc),
-            5 => cmp_opt(norm(&a.last_check), norm(&b.last_check), desc),
+            5 => cmp_text_opt(&a.last_check, &b.last_check, desc),
             _ => std::cmp::Ordering::Equal,
         }
     };
@@ -1994,6 +2007,49 @@ fn log_visible(e: &LogEntry, keyword: &str, level: u8) -> bool {
         return true;
     }
     e.msg.to_lowercase().contains(keyword) || e.scope.to_lowercase().contains(keyword)
+}
+
+/// 按字节比较、只折叠 ASCII 大小写，不分配字符串（排序每帧要比较几百次）
+fn cmp_text(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .zip(b.bytes())
+        .find_map(|(x, y)| {
+            let (x, y) = (x.to_ascii_lowercase(), y.to_ascii_lowercase());
+            (x != y).then(|| x.cmp(&y))
+        })
+        .unwrap_or_else(|| a.len().cmp(&b.len()))
+}
+
+/// 空值永远垫底，方向只影响有值的两项
+fn cmp_text_opt(a: &str, b: &str, desc: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (a, b) = (a.trim(), b.trim());
+    match (a.is_empty(), b.is_empty()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => {
+            let o = cmp_text(a, b);
+            if desc {
+                o.reverse()
+            } else {
+                o
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cmp_text_ignores_ascii_case_and_keeps_empty_last() {
+    use std::cmp::Ordering;
+    assert_eq!(cmp_text("Alpha", "alpha"), Ordering::Equal);
+    assert_eq!(cmp_text("alpha", "Beta"), Ordering::Less);
+    assert_eq!(cmp_text("abc", "abcd"), Ordering::Less);
+    assert_eq!(cmp_text("中文", "中文x"), Ordering::Less);
+    assert_eq!(cmp_text_opt("", "x", true), Ordering::Greater);
+    assert_eq!(cmp_text_opt("  ", "", false), Ordering::Equal);
+    assert_eq!(cmp_text_opt("b", "A", false), Ordering::Greater);
 }
 
 /// 忽略 ASCII 大小写、不分配字符串的包含判断：列表每帧要跑几十次

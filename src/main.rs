@@ -279,6 +279,7 @@ fn headless_check() -> anyhow::Result<()> {
         busy: false,
         last_check_at: None,
         stars_progress: None,
+        logs_seq: 0,
         releases: Vec::new(),
     };
     let mut changed = 0;
