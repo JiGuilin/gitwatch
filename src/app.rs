@@ -437,6 +437,7 @@ impl App {
     fn add_found(&mut self, found: Vec<PathBuf>) -> (usize, usize) {
         let mut added = 0usize;
         let mut skipped = 0usize;
+        let mut new_ids: Vec<u64> = Vec::new();
         {
             let mut s = self.shared.lock().unwrap();
             let mut next = s.projects.iter().map(|p| p.id).max().unwrap_or(0) + 1;
@@ -456,13 +457,17 @@ impl App {
                 proj.id = next;
                 next += 1;
                 proj.refresh_local();
+                new_ids.push(proj.id);
                 s.projects.push(proj);
                 added += 1;
             }
         }
         if added > 0 {
             self.save_now();
-            let _ = self.tx.send(Cmd::CheckAll);
+            // 只查刚加进来的这些；查全部是浪费，用户只是加了新项目
+            for id in new_ids {
+                let _ = self.tx.send(Cmd::CheckOne(id));
+            }
         }
         (added, skipped)
     }
