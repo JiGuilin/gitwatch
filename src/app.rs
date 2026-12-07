@@ -817,43 +817,48 @@ impl eframe::App for App {
                     }
                 });
                 ui.separator();
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        let f = self.log_filter.trim().to_lowercase();
-                        let mut n = 0;
-                        for e in logs.iter().rev() {
-                            if !f.is_empty()
-                                && !e.msg.to_lowercase().contains(&f)
-                                && !e.scope.to_lowercase().contains(&f)
-                            {
-                                continue;
-                            }
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    egui::RichText::new(&e.ts)
-                                        .size(11.0)
-                                        .color(egui::Color32::from_gray(120)),
-                                );
-                                ui.label(
-                                    egui::RichText::new(format!("[{}]", e.scope))
-                                        .size(11.0)
-                                        .color(egui::Color32::from_gray(150)),
-                                );
-                                ui.label(
-                                    egui::RichText::new(e.level.tag())
-                                        .size(11.0)
-                                        .color(e.level.color()),
-                                );
-                                ui.label(egui::RichText::new(&e.msg).size(12.0));
-                            });
-                            n += 1;
-                            if n >= 500 {
-                                break;
-                            }
+                let log_area = egui::ScrollArea::vertical()
+                    .id_salt("global_log")
+                    .auto_shrink([false, false]);
+                let log_area = if self.draft.log_autoscroll {
+                    log_area.vertical_scroll_offset(0.0)
+                } else {
+                    log_area
+                };
+                log_area.show(ui, |ui| {
+                    let f = self.log_filter.trim().to_lowercase();
+                    let mut n = 0;
+                    for e in logs.iter().rev() {
+                        if !f.is_empty()
+                            && !e.msg.to_lowercase().contains(&f)
+                            && !e.scope.to_lowercase().contains(&f)
+                        {
+                            continue;
                         }
-                    });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(&e.ts)
+                                    .size(11.0)
+                                    .color(egui::Color32::from_gray(120)),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("[{}]", e.scope))
+                                    .size(11.0)
+                                    .color(egui::Color32::from_gray(150)),
+                            );
+                            ui.label(
+                                egui::RichText::new(e.level.tag())
+                                    .size(11.0)
+                                    .color(e.level.color()),
+                            );
+                            ui.label(egui::RichText::new(&e.msg).size(12.0));
+                        });
+                        n += 1;
+                        if n >= 500 {
+                            break;
+                        }
+                    }
+                });
             });
 
         if self.last_selected != self.selected {
@@ -1015,10 +1020,15 @@ impl eframe::App for App {
                         });
                     ui.separator();
                     ui.label(egui::RichText::new("该项目最近日志").size(12.0).strong());
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
+                    let proj_area = egui::ScrollArea::vertical()
+                        .id_salt("project_log")
+                        .auto_shrink([false, false]);
+                    let proj_area = if self.draft.log_autoscroll {
+                        proj_area.vertical_scroll_offset(0.0)
+                    } else {
+                        proj_area
+                    };
+                    proj_area.show(ui, |ui| {
                             let mut count = 0;
                             for e in logs.iter().rev() {
                                 if e.scope != p.name {
@@ -1314,6 +1324,12 @@ impl App {
                             .num_columns(2)
                             .spacing([14.0, 8.0])
                             .show(ui, |ui| {
+                                ui.label("日志自动滚动");
+                                ui.checkbox(
+                                    &mut self.draft.log_autoscroll,
+                                    "日志面板始终显示最新记录（默认开）",
+                                );
+                                ui.end_row();
                                 ui.label("主题");
                                 ui.horizontal(|ui| {
                                     ui.selectable_value(&mut self.draft.dark, true, "深色");

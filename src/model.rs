@@ -159,6 +159,8 @@ pub struct Settings {
     pub font_path: String,
     pub dark: bool,
     pub max_logs: usize,
+    /// 日志面板自动滚动到最新一条（默认开）
+    pub log_autoscroll: bool,
     pub repos_dir: String,
     pub auto_clone_on_add: bool,
     pub scan_depth: u32,
@@ -189,6 +191,7 @@ impl Default for Settings {
             font_path: String::new(),
             dark: true,
             max_logs: 2000,
+            log_autoscroll: true,
             repos_dir: String::new(),
             auto_clone_on_add: false,
             scan_depth: 3,
