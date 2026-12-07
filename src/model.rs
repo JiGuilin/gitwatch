@@ -207,6 +207,9 @@ pub struct Project {
     pub remote_head: String,
     pub last_check: String,
     pub last_error: String,
+    /// 仅运行时使用：正在检查/更新/克隆
+    #[serde(skip)]
+    pub checking: bool,
 }
 
 impl Default for Project {
@@ -225,6 +228,7 @@ impl Default for Project {
             remote_head: String::new(),
             last_check: String::new(),
             last_error: String::new(),
+            checking: false,
         }
     }
 }

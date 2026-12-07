@@ -47,6 +47,13 @@ fn sanitize(name: &str) -> String {
     s
 }
 
+fn mark_checking(store: &Store, id: u64, on: bool) {
+    let mut s = store.lock().unwrap();
+    if let Some(p) = s.projects.iter_mut().find(|x| x.id == id) {
+        p.checking = on;
+    }
+}
+
 fn apply_result(store: &Store, pid: u64, res: &CheckResult, settings: &Settings) {
     let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let mut s = store.lock().unwrap();
@@ -73,6 +80,7 @@ fn apply_result(store: &Store, pid: u64, res: &CheckResult, settings: &Settings)
             p.url = res.url.clone();
         }
         p.last_check = now;
+        p.checking = false;
         p.last_error = if res.state == CheckState::Error {
             res.note.clone()
         } else {
@@ -120,6 +128,8 @@ pub fn check_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
     let mut errors: Vec<String> = Vec::new();
 
     for p in projects.iter().filter(|p| p.enabled) {
+        mark_checking(store, p.id, true);
+        ctx.request_repaint();
         let res = check_one(&settings, p);
         match res.state {
             CheckState::Behind => changed.push((p.name.clone(), res.behind.max(1))),
@@ -191,6 +201,8 @@ pub fn check_single(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) 
         )
     };
     let Some(p) = p else { return };
+    mark_checking(store, id, true);
+    ctx.request_repaint();
     let res = check_one(&settings, &p);
     apply_result(store, id, &res, &settings);
     saver();
@@ -220,6 +232,8 @@ pub fn update_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
     }
     ctx.request_repaint();
 
+    mark_checking(store, id, true);
+    ctx.request_repaint();
     let out = git::pull_project(&p, &settings);
     let ok = out.ok;
     let text = out.combined();
@@ -286,6 +300,8 @@ pub fn clone_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
     }
     ctx.request_repaint();
 
+    mark_checking(store, id, true);
+    ctx.request_repaint();
     let out = git::clone_project(&p.url, &dest, &settings);
     {
         let mut s = store.lock().unwrap();

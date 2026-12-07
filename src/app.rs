@@ -656,7 +656,12 @@ impl eframe::App for App {
                             shown += 1;
                             let sel = self.selected == Some(p.id);
                             ui.horizontal(|ui| {
-                                ui.colored_label(p.state.color(), "●");
+                                let dot = if p.checking {
+                                    egui::Color32::from_rgb(122, 170, 247)
+                                } else {
+                                    p.state.color()
+                                };
+                                ui.colored_label(dot, "●");
                                 let title = if p.name.is_empty() {
                                     "(未命名)"
                                 } else {
@@ -668,11 +673,12 @@ impl eframe::App for App {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        ui.label(
-                                            egui::RichText::new(p.state.label())
-                                                .size(11.0)
-                                                .color(p.state.color()),
-                                        );
+                                        let (text, color) = if p.checking {
+                                            ("正在检查…", egui::Color32::from_rgb(122, 170, 247))
+                                        } else {
+                                            (p.state.label(), p.state.color())
+                                        };
+                                        ui.label(egui::RichText::new(text).size(11.0).color(color));
                                     },
                                 );
                             });
