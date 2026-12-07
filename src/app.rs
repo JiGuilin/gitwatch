@@ -1157,18 +1157,20 @@ impl eframe::App for App {
                     });
                 }
                 ui.add_space(4.0);
+                // 只构建视口内的行：每行高度固定，项目再多也只画看得见的那些
+                let f = self.filter.trim().to_lowercase();
+                let visible: Vec<&Project> = projects
+                    .iter()
+                    .filter(|p| self.project_visible(p, &f))
+                    .collect();
+                // 行间距要在 show_rows 之前定好：它按 row_h + item_spacing 算每行偏移
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let row_h = ui.spacing().interact_size.y.max(22.0);
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        let f = self.filter.trim().to_lowercase();
-                        let mut shown = 0usize;
-                        for p in projects.iter() {
-                            if !self.project_visible(p, &f) {
-                                continue;
-                            }
+                    .show_rows(ui, row_h, visible.len(), |ui, range| {
+                        for p in &visible[range] {
                             let is_local = p.local_ok;
-                            shown += 1;
                             let sel = self.selected == Some(p.id);
                             let multi_on = self.multi.contains(&p.id);
                             // 整行可点：先占一整行矩形，点行内任何位置都算选中
@@ -1400,7 +1402,7 @@ impl eframe::App for App {
                                 );
                             }
                         }
-                        if shown == 0 {
+                        if visible.is_empty() {
                             ui.add_space(10.0);
                             let hint = if projects.is_empty() {
                                 "还没有项目：点「＋ 添加」，或把文件夹拖进来"
