@@ -832,7 +832,7 @@ impl App {
                                 ui.label("测试弹窗");
                                 if ui.button("弹一个测试通知").clicked() {
                                     self.toast = Some(ToastView {
-                                        title: "GitWatch 测试通知".into(),
+                                        title: "测试通知 · 样式预览".into(),
                                         lines: vec![
                                             "这是一个示例提醒".into(),
                                             "project-x · 落后 3 个提交".into(),
@@ -1070,15 +1070,8 @@ impl App {
         let height = pad * 2.0 + 24.0 + 8.0 + n_lines * line_h + 10.0 + 28.0;
         let margin = 16.0;
         let taskbar = 56.0;
-        let pos = match self.draft.toast_corner {
-            Corner::BottomRight => egui::pos2(
-                screen.x - width - margin,
-                screen.y - height - margin - taskbar,
-            ),
-            Corner::BottomLeft => egui::pos2(margin, screen.y - height - margin - taskbar),
-            Corner::TopRight => egui::pos2(screen.x - width - margin, margin + 40.0),
-            Corner::TopLeft => egui::pos2(margin, margin + 40.0),
-        };
+        let corner = self.draft.toast_corner;
+        let pos = toast_pos(corner, screen, width, height, margin, taskbar);
         let (bg, accent) = if toast.has_error {
             (
                 egui::Color32::from_rgb(46, 30, 32),
@@ -1103,6 +1096,7 @@ impl App {
             .with_resizable(false)
             .with_always_on_top()
             .with_taskbar(false);
+        let mut content_h = 0.0f32;
         ctx.show_viewport_immediate(viewport_id, builder, |ui, _class| {
             egui::Frame::NONE
                 .fill(bg)
@@ -1128,7 +1122,7 @@ impl App {
                     for line in lines.iter() {
                         ui.label(egui::RichText::new(line).size(13.0));
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if ui.button("打开主界面").clicked() {
                             act_open = true;
@@ -1137,7 +1131,17 @@ impl App {
                             act_close = true;
                         }
                     });
+                    content_h = ui.min_rect().height();
                 });
+            let want = (content_h + pad * 2.0 + 2.0).ceil();
+            if (want - height).abs() > 2.0 {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(width, want)));
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::OuterPosition(toast_pos(
+                        corner, screen, width, want, margin, taskbar,
+                    )));
+            }
         });
         if act_open {
             self.show_main(ctx);
@@ -1145,5 +1149,24 @@ impl App {
         } else if act_close {
             self.toast = None;
         }
+    }
+}
+
+fn toast_pos(
+    corner: Corner,
+    screen: egui::Vec2,
+    width: f32,
+    height: f32,
+    margin: f32,
+    taskbar: f32,
+) -> egui::Pos2 {
+    match corner {
+        Corner::BottomRight => egui::pos2(
+            screen.x - width - margin,
+            screen.y - height - margin - taskbar,
+        ),
+        Corner::BottomLeft => egui::pos2(margin, screen.y - height - margin - taskbar),
+        Corner::TopRight => egui::pos2(screen.x - width - margin, margin + 40.0),
+        Corner::TopLeft => egui::pos2(margin, margin + 40.0),
     }
 }
