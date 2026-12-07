@@ -1064,8 +1064,10 @@ impl App {
         }
         let screen = self.screen.unwrap_or(egui::vec2(1920.0, 1080.0));
         let width = self.draft.toast_width.clamp(260.0, 760.0);
-        let line_h = 20.0;
-        let height = 58.0 + toast.lines.len() as f32 * line_h + 42.0;
+        let pad = 14.0;
+        let line_h = 21.0;
+        let n_lines = toast.lines.len().max(1) as f32;
+        let height = pad * 2.0 + 24.0 + 8.0 + n_lines * line_h + 10.0 + 28.0;
         let margin = 16.0;
         let taskbar = 56.0;
         let pos = match self.draft.toast_corner {
@@ -1077,10 +1079,16 @@ impl App {
             Corner::TopRight => egui::pos2(screen.x - width - margin, margin + 40.0),
             Corner::TopLeft => egui::pos2(margin, margin + 40.0),
         };
-        let bg = if toast.has_error {
-            egui::Color32::from_rgb(52, 34, 36)
+        let (bg, accent) = if toast.has_error {
+            (
+                egui::Color32::from_rgb(46, 30, 32),
+                egui::Color32::from_rgb(206, 78, 78),
+            )
         } else {
-            egui::Color32::from_rgb(32, 38, 48)
+            (
+                egui::Color32::from_rgb(28, 34, 44),
+                egui::Color32::from_rgb(74, 150, 240),
+            )
         };
         let mut act_close = false;
         let mut act_open = false;
@@ -1096,10 +1104,13 @@ impl App {
             .with_always_on_top()
             .with_taskbar(false);
         ctx.show_viewport_immediate(viewport_id, builder, |ui, _class| {
-            egui::CentralPanel::default()
-                .frame(egui::Frame::NONE.fill(bg))
+            egui::Frame::NONE
+                .fill(bg)
+                .inner_margin(egui::Margin::same(pad as i8))
+                .corner_radius(egui::CornerRadius::same(10))
+                .stroke(egui::Stroke::new(1.0, accent))
                 .show(ui, |ui| {
-                    ui.add_space(8.0);
+                    ui.set_width(width - pad * 2.0);
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new("GitWatch")
