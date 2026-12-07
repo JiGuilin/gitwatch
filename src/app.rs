@@ -29,6 +29,9 @@ pub struct App {
     detail_tab: u8,
     confirm_delete: Option<u64>,
     delete_ack: bool,
+    confirm_reset: Option<u64>,
+    reset_ack: bool,
+    log_level: u8,
     add_input: String,
     add_name: String,
     add_branch: String,
@@ -243,6 +246,9 @@ impl App {
             detail_tab: 0,
             confirm_delete: None,
             delete_ack: false,
+            confirm_reset: None,
+            reset_ack: false,
+            log_level: 0,
             add_input: String::new(),
             add_name: String::new(),
             add_branch: String::new(),
@@ -725,29 +731,6 @@ impl eframe::App for App {
                             self.scan_dir(dir);
                         }
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(format!("{} 个", projects.len()))
-                                .size(11.0)
-                                .color(egui::Color32::from_gray(140)),
-                        );
-                        let star_label = match stars_progress {
-                            Some((done, total)) => format!("★ {done}/{total}"),
-                            None => "★ 补齐".to_string(),
-                        };
-                        if ui
-                            .add_enabled(
-                                stars_progress.is_none(),
-                                egui::Button::new(star_label).small(),
-                            )
-                            .on_hover_text(
-                                "补齐所有项目的 Star 数：只查没有值或超过 6 小时的项目，已有值的不重复请求",
-                            )
-                            .clicked()
-                        {
-                            let _ = self.tx.send(Cmd::LoadStarsAll);
-                        }
-                    });
                 });
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
@@ -767,9 +750,10 @@ impl eframe::App for App {
                         {
                             self.draft.sort_desc = !self.draft.sort_desc;
                         }
+                        let combo_w = (ui.available_width() - 30.0).clamp(64.0, 112.0);
                         egui::ComboBox::from_id_salt("sort_mode")
                             .selected_text(sort_label(self.draft.sort_mode))
-                            .width(112.0)
+                            .width(combo_w)
                             .show_ui(ui, |ui| {
                                 for (v, label) in [
                                     (0u8, "添加顺序"),
@@ -786,17 +770,25 @@ impl eframe::App for App {
                 });
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
-                    let reserve = if self.filter.is_empty() { 0.0 } else { 26.0 };
-                    let w = (ui.available_width() - reserve).max(80.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.filter)
-                            .hint_text("筛选项目…")
-                            .desired_width(w),
-                    );
-                    if !self.filter.is_empty()
-                        && ui.small_button("✕").on_hover_text("清空筛选").clicked()
-                    {
-                        self.filter.clear();
+                    if self.filter.is_empty() {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.filter)
+                                .hint_text("筛选项目…")
+                                .desired_width(ui.available_width()),
+                        );
+                    } else {
+                        // 从右往左排：先放清空按钮，输入框吃掉剩下的宽度，整行永远不超宽
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("✕").on_hover_text("清空筛选").clicked() {
+                                self.filter.clear();
+                            }
+                            let w = (ui.available_width() - 2.0).max(40.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.filter)
+                                    .hint_text("筛选项目…")
+                                    .desired_width(w),
+                            );
+                        });
                     }
                 });
                 ui.add_space(4.0);
@@ -837,11 +829,14 @@ impl eframe::App for App {
                                 };
                                 ui.painter().rect_filled(row_rect, 4.0, bg);
                             }
-                            let tip = if p.path.is_empty() {
+                            let mut tip = if p.path.is_empty() {
                                 p.url.clone()
                             } else {
                                 p.path.clone()
                             };
+                            if !p.last_error.is_empty() {
+                                tip = format!("{tip}\n\n最近错误：{}", p.last_error);
+                            }
                             let row_resp = if tip.is_empty() {
                                 row_resp
                             } else {
@@ -896,7 +891,10 @@ impl eframe::App for App {
                             let mut tail = ui.new_child(
                                 egui::UiBuilder::new()
                                     .max_rect(egui::Rect::from_min_max(
-                                        egui::pos2(row_rect.right() - 6.0 - status_w, row_rect.top()),
+                                        egui::pos2(
+                                            row_rect.right() - 6.0 - status_w,
+                                            row_rect.top(),
+                                        ),
                                         egui::pos2(row_rect.right() - 6.0, row_rect.bottom()),
                                     ))
                                     .layout(egui::Layout::right_to_left(egui::Align::Center)),
@@ -1016,9 +1014,17 @@ impl eframe::App for App {
                             .hint_text("过滤关键字…")
                             .desired_width(190.0),
                     );
-                    if ui.button("复制全部").clicked() {
+                    if ui
+                        .button("复制全部")
+                        .on_hover_text("按当前的级别与关键字筛选结果复制")
+                        .clicked()
+                    {
                         let mut text = String::new();
+                        let kw = self.log_filter.trim().to_lowercase();
                         for e in logs.iter() {
+                            if !log_visible(e, &kw, self.log_level) {
+                                continue;
+                            }
                             text.push_str(&format!(
                                 "{} [{}] [{}] {}\n",
                                 e.ts,
@@ -1036,6 +1042,20 @@ impl eframe::App for App {
                         self.shared.lock().unwrap().logs.clear();
                     }
                     ui.separator();
+                    egui::ComboBox::from_id_salt("log_level")
+                        .selected_text(log_level_label(self.log_level))
+                        .width(84.0)
+                        .show_ui(ui, |ui| {
+                            for (v, label) in [
+                                (0u8, "全部级别"),
+                                (1, "信息"),
+                                (2, "成功"),
+                                (3, "警告"),
+                                (4, "错误"),
+                            ] {
+                                ui.selectable_value(&mut self.log_level, v, label);
+                            }
+                        });
                     ui.checkbox(&mut self.draft.log_autoscroll, "自动滚动")
                         .on_hover_text("新日志进来自动停在最新一条；取消后可以往回翻看更早的记录");
                 });
@@ -1052,10 +1072,7 @@ impl eframe::App for App {
                     let f = self.log_filter.trim().to_lowercase();
                     let mut n = 0;
                     for e in logs.iter().rev() {
-                        if !f.is_empty()
-                            && !e.msg.to_lowercase().contains(&f)
-                            && !e.scope.to_lowercase().contains(&f)
-                        {
+                        if !log_visible(e, &f, self.log_level) {
                             continue;
                         }
                         ui.horizontal_wrapped(|ui| {
@@ -1174,6 +1191,37 @@ impl eframe::App for App {
                         ui.label("状态");
                         ui.label(format!("{} · 落后 {} / 领先 {}", p.state.label(), p.behind, p.ahead));
                         ui.end_row();
+                        if p.ahead > 0 {
+                            ui.label("分叉处置");
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "本地有 {} 个远端没有的提交",
+                                        p.ahead
+                                    ))
+                                    .size(11.0)
+                                    .color(egui::Color32::from_rgb(232, 170, 60)),
+                                );
+                                if p.kind == RepoKind::Git
+                                    && ui
+                                        .add_enabled(
+                                            !busy,
+                                            egui::Button::new(
+                                                egui::RichText::new("重置到远端")
+                                                    .color(egui::Color32::from_rgb(232, 96, 96)),
+                                            ),
+                                        )
+                                        .on_hover_text(
+                                            "git fetch + reset --hard 到上游分支；本地提交会先备份成 gitwatch-backup-* 的 tag",
+                                        )
+                                        .clicked()
+                                {
+                                    self.confirm_reset = Some(p.id);
+                                    self.reset_ack = false;
+                                }
+                            });
+                            ui.end_row();
+                        }
                         ui.label("提交");
                         let lh = short_sha(&p.local_head);
                         let rh = short_sha(&p.remote_head);
@@ -1380,6 +1428,7 @@ impl eframe::App for App {
         self.settings_window(&ctx);
         self.add_window(&ctx);
         self.delete_window(&ctx);
+        self.reset_window(&ctx);
         self.toast_window(&ctx);
     }
 }
@@ -1438,6 +1487,34 @@ fn sort_projects(list: &mut [Project], mode: u8, desc: bool) {
     };
     // 置顶项永远在最前；同一组内按所选规则排（sort_by 稳定，默认顺序不会被搅乱）
     list.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| key(a, b)));
+}
+
+fn log_level_label(level: u8) -> &'static str {
+    match level {
+        1 => "信息",
+        2 => "成功",
+        3 => "警告",
+        4 => "错误",
+        _ => "全部级别",
+    }
+}
+
+fn log_visible(e: &LogEntry, keyword: &str, level: u8) -> bool {
+    if level != 0 {
+        let idx = match e.level {
+            LogLevel::Info => 1,
+            LogLevel::Ok => 2,
+            LogLevel::Warn => 3,
+            LogLevel::Error => 4,
+        };
+        if idx != level {
+            return false;
+        }
+    }
+    if keyword.is_empty() {
+        return true;
+    }
+    e.msg.to_lowercase().contains(keyword) || e.scope.to_lowercase().contains(keyword)
 }
 
 fn text_width(ui: &egui::Ui, text: &str, size: f32) -> f32 {
@@ -1874,6 +1951,18 @@ impl App {
 
         settings_section(ui, "数据与关于", "配置和日志都放在这个目录下");
         settings_grid("set_data").show(ui, |ui| {
+            ui.label("Star 数");
+            ui.horizontal(|ui| {
+                if ui
+                    .button("补齐所有项目")
+                    .on_hover_text("只查没有值或超过 6 小时的项目，已有值的不重复请求")
+                    .clicked()
+                {
+                    let _ = self.tx.send(Cmd::LoadStarsAll);
+                }
+                settings_hint(ui, "进度见顶部状态栏与运行日志");
+            });
+            ui.end_row();
             ui.label("配置文件");
             ui.horizontal(|ui| {
                 ui.add(
@@ -1976,6 +2065,94 @@ impl App {
         self.draft = d;
         install_fonts(ctx, &self.draft.font_path);
         self.log(LogLevel::Info, "设置", "已恢复全部默认设置");
+    }
+
+    fn reset_window(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.confirm_reset else {
+            return;
+        };
+        let target = {
+            let s = self.shared.lock().unwrap();
+            s.projects
+                .iter()
+                .find(|x| x.id == id)
+                .map(|p| (p.name.clone(), p.path.clone(), p.branch.clone(), p.ahead))
+        };
+        let Some((name, path, branch, ahead)) = target else {
+            self.confirm_reset = None;
+            return;
+        };
+        let mut open = true;
+        let mut cancel = false;
+        let mut confirm = false;
+        egui::Window::new("重置到远端")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(520.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new("会把本地分支硬重置到远端，本地提交与未提交改动都会丢弃。")
+                        .strong(),
+                );
+                ui.add_space(4.0);
+                egui::Grid::new("reset_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("项目");
+                        ui.label(if name.is_empty() { "(未命名)" } else { name.as_str() });
+                        ui.end_row();
+                        ui.label("目录");
+                        ui.label(egui::RichText::new(&path).monospace().size(12.0));
+                        ui.end_row();
+                        ui.label("分支");
+                        ui.label(if branch.is_empty() { "自动" } else { branch.as_str() });
+                        ui.end_row();
+                        ui.label("会丢弃");
+                        ui.label(format!("本地 {ahead} 个提交（执行前自动备份成 tag）"));
+                        ui.end_row();
+                    });
+                ui.add_space(6.0);
+                settings_hint(
+                    ui,
+                    "执行前会打一个 gitwatch-backup-<时间> 的 tag，想找回旧提交：git reset --hard <tag>",
+                );
+                ui.add_space(6.0);
+                ui.checkbox(&mut self.reset_ack, "我确认把本地重置到远端");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            self.reset_ack,
+                            egui::Button::new(
+                                egui::RichText::new("重置")
+                                    .color(egui::Color32::from_rgb(232, 96, 96)),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if confirm {
+            let _ = self.tx.send(Cmd::ResetToRemote(id));
+            self.log(
+                LogLevel::Info,
+                name.as_str(),
+                format!("开始把 {path} 重置到远端"),
+            );
+            self.confirm_reset = None;
+            self.reset_ack = false;
+        } else if cancel || !open {
+            self.confirm_reset = None;
+            self.reset_ack = false;
+        }
     }
 
     fn delete_window(&mut self, ctx: &egui::Context) {

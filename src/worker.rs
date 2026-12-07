@@ -15,6 +15,7 @@ pub enum Cmd {
     DeleteLocal(u64),
     LoadStars(u64),
     LoadStarsAll,
+    ResetToRemote(u64),
     LoadLog(u64),
     Reschedule,
     Shutdown,
@@ -783,6 +784,125 @@ pub fn stars_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
     ctx.request_repaint();
 }
 
+/// 把本地硬重置到远端分支：先打一个备份 tag，再 fetch + reset --hard。
+/// 专门对付「已分叉」且本地提交都是上游旧历史的情况。
+pub fn reset_to_remote(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
+    let (settings, p) = {
+        let s = store.lock().unwrap();
+        (
+            s.settings.clone(),
+            s.projects.iter().find(|x| x.id == id).cloned(),
+        )
+    };
+    let Some(p) = p else { return };
+    if p.kind != RepoKind::Git {
+        let mut s = store.lock().unwrap();
+        s.log(
+            LogLevel::Warn,
+            &p.name,
+            "SVN 工作副本的版本号是线性的，直接点「更新」即可",
+        );
+        return;
+    }
+    if !p.has_local() {
+        let mut s = store.lock().unwrap();
+        s.log(LogLevel::Warn, &p.name, "没有本地工作副本，无法重置");
+        return;
+    }
+    let path = PathBuf::from(&p.path);
+    let to = Duration::from_secs(settings.git_timeout_secs.clamp(10, 3600));
+    mark_checking(store, id, true);
+    ctx.request_repaint();
+
+    // 1) 先给当前 HEAD 打 tag，重置错了还能找回
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let tag = format!("gitwatch-backup-{stamp}");
+    let tagged = git::run_git(
+        Some(&path),
+        &git::git_args(&settings, &["tag", "-f", tag.as_str(), "HEAD"]),
+        to,
+    )
+    .ok;
+
+    // 2) fetch 并确定上游引用
+    let fetch = git::run_git(
+        Some(&path),
+        &git::git_args(&settings, &["fetch", "--prune"]),
+        to,
+    );
+    if !fetch.ok {
+        mark_checking(store, id, false);
+        let mut s = store.lock().unwrap();
+        s.log(
+            LogLevel::Error,
+            &p.name,
+            format!(
+                "重置失败：fetch 出错 {}",
+                git::first_line(&fetch.combined())
+            ),
+        );
+        return;
+    }
+    let up = git::run_git(
+        Some(&path),
+        &git::git_args(
+            &settings,
+            &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+        ),
+        to,
+    );
+    let target = if up.ok && !up.stdout.trim().is_empty() {
+        up.stdout.trim().to_string()
+    } else {
+        let b = if p.branch.is_empty() {
+            git::current_branch(&path, &settings).unwrap_or_default()
+        } else {
+            p.branch.clone()
+        };
+        if b.is_empty() {
+            mark_checking(store, id, false);
+            let mut s = store.lock().unwrap();
+            s.log(LogLevel::Error, &p.name, "重置失败：无法确定当前分支");
+            return;
+        }
+        format!("origin/{b}")
+    };
+
+    // 3) 真正重置
+    let reset = git::run_git(
+        Some(&path),
+        &git::git_args(&settings, &["reset", "--hard", target.as_str()]),
+        to,
+    );
+    let ok = reset.ok;
+    {
+        let mut s = store.lock().unwrap();
+        if ok {
+            let backup = if tagged {
+                format!("（旧 HEAD 已备份为 tag {tag}）")
+            } else {
+                String::new()
+            };
+            s.log(LogLevel::Ok, &p.name, format!("已重置到 {target}{backup}"));
+        } else {
+            s.log(
+                LogLevel::Error,
+                &p.name,
+                format!("重置失败：{}", git::first_line(&reset.combined())),
+            );
+        }
+        s.busy = false;
+    }
+    ctx.request_repaint();
+    if ok {
+        // 重置完立刻复核，让列表状态跟上
+        let res = git::check_local(&p, &settings);
+        apply_result(store, id, &res, &settings);
+        saver();
+        ctx.request_repaint();
+    }
+}
+
 /// 删除项目的本地工作副本（不可恢复）。
 /// 只删「确实是 git/svn 工作副本」的目录，且有未提交改动时直接拒绝，避免误伤。
 pub fn delete_local_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
@@ -869,6 +989,7 @@ pub fn spawn(store: Store, ctx: egui::Context, saver: Saver) -> mpsc::Sender<Cmd
                 Ok(Cmd::DeleteLocal(id)) => delete_local_one(&store, &ctx, &saver, id),
                 Ok(Cmd::LoadStars(id)) => stars_one(&store, &ctx, &saver, id),
                 Ok(Cmd::LoadStarsAll) => stars_all(&store, &ctx, &saver),
+                Ok(Cmd::ResetToRemote(id)) => reset_to_remote(&store, &ctx, &saver, id),
                 Ok(Cmd::LoadLog(id)) => load_log(&store, &ctx, id),
                 Ok(Cmd::Reschedule) => {
                     deadline = next_deadline(&store);
