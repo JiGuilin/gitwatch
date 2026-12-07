@@ -451,7 +451,7 @@ impl App {
             let existing: Vec<String> = s.projects.iter().map(|p| norm_path(&p.path)).collect();
             for d in found {
                 let key = norm_path(&d.to_string_lossy());
-                if existing.iter().any(|e| *e == key) {
+                if existing.contains(&key) {
                     skipped += 1;
                     continue;
                 }
@@ -571,6 +571,17 @@ impl App {
     }
 
     /// 列表可见性：关键字 + 类型 + 状态。点击时的范围选择也走这套规则
+    /// 改一个项目并落盘：原来 lock / find / save 三段代码散在好几处
+    fn save_project(&mut self, id: u64, f: impl FnOnce(&mut Project)) {
+        {
+            let mut s = self.shared.lock().unwrap();
+            if let Some(p) = s.projects.iter_mut().find(|p| p.id == id) {
+                f(p);
+            }
+        }
+        self.save_now();
+    }
+
     fn project_visible(&self, p: &Project, f: &str) -> bool {
         if !self.tag_filter.is_empty()
             && !p
@@ -581,10 +592,10 @@ impl App {
             return false;
         }
         if !f.is_empty()
-            && !p.name.to_lowercase().contains(f)
-            && !p.path.to_lowercase().contains(f)
-            && !p.url.to_lowercase().contains(f)
-            && !p.tags.iter().any(|t| t.to_lowercase().contains(f))
+            && !has(&p.name, f)
+            && !has(&p.path, f)
+            && !has(&p.url, f)
+            && !p.tags.iter().any(|t| has(t, f))
         {
             return false;
         }
@@ -1056,34 +1067,24 @@ impl eframe::App for App {
                                 ui.selectable_value(&mut self.state_filter, v, label);
                             }
                         });
-                    if self.filter.is_empty() {
+                    // 从右往左排：有内容时先放清空按钮，输入框吃掉剩下的宽度，整行不会超宽
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !self.filter.is_empty()
+                            && ui.small_button("✕").on_hover_text("清空筛选").clicked()
+                        {
+                            self.filter.clear();
+                        }
+                        let w = (ui.available_width() - 2.0).max(40.0);
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut self.filter)
                                 .hint_text("筛选项目（Ctrl+F）")
-                                .desired_width(ui.available_width()),
+                                .desired_width(w),
                         );
                         if self.focus_filter {
                             resp.request_focus();
                             self.focus_filter = false;
                         }
-                    } else {
-                        // 从右往左排：先放清空按钮，输入框吃掉剩下的宽度，整行永远不超宽
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("✕").on_hover_text("清空筛选").clicked() {
-                                self.filter.clear();
-                            }
-                            let w = (ui.available_width() - 2.0).max(40.0);
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.filter)
-                                    .hint_text("筛选项目（Ctrl+F）")
-                                    .desired_width(w),
-                            );
-                            if self.focus_filter {
-                                resp.request_focus();
-                                self.focus_filter = false;
-                            }
-                        });
-                    }
+                    });
                 });
                 // 标签快捷切换：只列出项目里真的用到的标签
                 let mut tags: Vec<String> = Vec::new();
@@ -1229,15 +1230,7 @@ impl eframe::App for App {
                                     .button(if p.pinned { "取消置顶" } else { "置顶" })
                                     .clicked()
                                 {
-                                    {
-                                        let mut s = self.shared.lock().unwrap();
-                                        if let Some(x) =
-                                            s.projects.iter_mut().find(|x| x.id == p.id)
-                                        {
-                                            x.pinned = !x.pinned;
-                                        }
-                                    }
-                                    self.save_now();
+                                    self.save_project(p.id, |x| x.pinned = !x.pinned);
                                     ui.close();
                                 }
                                 ui.separator();
@@ -1713,13 +1706,7 @@ impl eframe::App for App {
                             .on_hover_text("置顶的项目始终排在列表最前面，不受排序影响")
                             .clicked()
                         {
-                            {
-                                let mut s = self.shared.lock().unwrap();
-                                if let Some(x) = s.projects.iter_mut().find(|x| x.id == p.id) {
-                                    x.pinned = !x.pinned;
-                                }
-                            }
-                            self.save_now();
+                            self.save_project(p.id, |x| x.pinned = !x.pinned);
                         }
                         let can_update = p.local_ok;
                         let can_clone = p.path.trim().is_empty() && !p.url.is_empty();
@@ -1768,13 +1755,7 @@ impl eframe::App for App {
                     ui.add_space(4.0);
                     let mut enabled = p.enabled;
                     if ui.checkbox(&mut enabled, "参与定时检查").changed() {
-                        {
-                            let mut s = self.shared.lock().unwrap();
-                            if let Some(x) = s.projects.iter_mut().find(|x| x.id == p.id) {
-                                x.enabled = enabled;
-                            }
-                        }
-                        self.save_now();
+                        self.save_project(p.id, |x| x.enabled = enabled);
                     }
                     ui.separator();
                     ui.horizontal(|ui| {
@@ -2013,6 +1994,29 @@ fn log_visible(e: &LogEntry, keyword: &str, level: u8) -> bool {
         return true;
     }
     e.msg.to_lowercase().contains(keyword) || e.scope.to_lowercase().contains(keyword)
+}
+
+/// 忽略 ASCII 大小写、不分配字符串的包含判断：列表每帧要跑几十次
+fn has(hay: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    hay.len() >= needle.len()
+        && hay
+            .as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+#[cfg(test)]
+#[test]
+fn has_is_case_insensitive_and_allocation_free() {
+    assert!(has("GitWatch", "watch"));
+    assert!(has("D:\\work\\gitea", "GITEA"));
+    assert!(has("中文项目", "中文"));
+    assert!(has("abc", ""));
+    assert!(!has("abc", "abcd"));
+    assert!(!has("abc", "xyz"));
 }
 
 fn text_width(ui: &egui::Ui, text: &str, size: f32) -> f32 {
@@ -2958,14 +2962,10 @@ impl App {
             });
         if save {
             let list: Vec<String> = tags.split_whitespace().map(|t| t.to_string()).collect();
-            {
-                let mut s = self.shared.lock().unwrap();
-                if let Some(x) = s.projects.iter_mut().find(|x| x.id == id) {
-                    x.tags = list;
-                    x.note = note.clone();
-                }
-            }
-            self.save_now();
+            self.save_project(id, |x| {
+                x.tags = list;
+                x.note = note.clone();
+            });
         } else if !cancel && open {
             // 输入中的内容写回，下一帧接着用
             self.meta_edit = Some((id, tags, note));
