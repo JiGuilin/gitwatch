@@ -2914,11 +2914,10 @@ impl App {
     }
 
     fn meta_window(&mut self, ctx: &egui::Context) {
-        let Some((id, tags0, note0)) = self.meta_edit.clone() else {
+        // 把草稿从 self 里取出来再写回去：留在 self 里每帧都会被重置，打一个字就丢
+        let Some((id, mut tags, mut note)) = self.meta_edit.take() else {
             return;
         };
-        let mut tags = tags0;
-        let mut note = note0;
         let mut open = true;
         let mut save = false;
         let mut cancel = false;
@@ -2963,9 +2962,9 @@ impl App {
                 }
             }
             self.save_now();
-            self.meta_edit = None;
-        } else if cancel || !open {
-            self.meta_edit = None;
+        } else if !cancel && open {
+            // 输入中的内容写回，下一帧接着用
+            self.meta_edit = Some((id, tags, note));
         }
     }
 
