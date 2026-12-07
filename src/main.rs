@@ -4,6 +4,7 @@ mod app;
 mod autostart;
 mod config;
 mod git;
+mod icon;
 mod logging;
 mod model;
 mod tray;
@@ -53,6 +54,7 @@ fn main() -> anyhow::Result<()> {
     let cfg = config::load();
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
+            .with_icon(icon::icon_data())
             .with_inner_size([1120.0, 740.0])
             .with_min_inner_size([880.0, 560.0])
             .with_title("GitWatch · 仓库更新监视"),

@@ -32,6 +32,7 @@ pub struct App {
     tray: Option<crate::tray::Tray>,
     screen: Option<egui::Vec2>,
     pending_hide: bool,
+    logo: egui::TextureHandle,
     git_ver: String,
     inited: bool,
     quitting: bool,
@@ -203,6 +204,17 @@ impl App {
         let registry_autostart = crate::autostart::registry_state();
 
         // 单实例：第二个进程通过本地端口通知本进程把窗口唤到前台
+        let logo_img = egui::ColorImage::from_rgba_unmultiplied(
+            [
+                crate::icon::LOGO_SIZE as usize,
+                crate::icon::LOGO_SIZE as usize,
+            ],
+            crate::icon::LOGO_RGBA,
+        );
+        let logo =
+            cc.egui_ctx
+                .load_texture("gitwatch_logo", logo_img, egui::TextureOptions::LINEAR);
+
         let show_request = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if let Some(listener) = instance.take() {
             let flag = show_request.clone();
@@ -236,6 +248,7 @@ impl App {
             tray,
             screen: None,
             pending_hide: background,
+            logo,
             git_ver,
             inited: false,
             quitting: false,
@@ -587,6 +600,10 @@ impl eframe::App for App {
         egui::Panel::top("top").show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
+                ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                    self.logo.id(),
+                    egui::vec2(22.0, 22.0),
+                )));
                 ui.heading("GitWatch");
                 ui.label(
                     egui::RichText::new("仓库更新监视")

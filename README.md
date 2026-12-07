@@ -1,5 +1,7 @@
 # GitWatch · git 仓库更新监视
 
+<p align="center"><img src="assets/logo-256.png" width="112" alt="GitWatch logo"></p>
+
 > Windows 桌面端小工具：定时检查一批 git 仓库（GitHub / Gitee / GitLab / 任意远程）有没有新提交，
 > 有更新就在屏幕角落弹窗提醒，可一键更新，全程留日志。Rust + eframe/egui，单文件 exe。
 
