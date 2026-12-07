@@ -39,7 +39,7 @@ fn main() -> anyhow::Result<()> {
         return headless_check();
     }
     if has("--help") || has("-h") {
-        println!("GitWatch 0.1.0");
+        println!("GitWatch {}", env!("CARGO_PKG_VERSION"));
         println!("  (无参数)     启动图形界面");
         println!("  --background 启动并隐藏主窗口，仅在托盘/后台运行");
         println!("  --check      无界面检查一遍所有项目并打印结果");
@@ -54,12 +54,23 @@ fn main() -> anyhow::Result<()> {
     let instance = match std::net::TcpListener::bind(("127.0.0.1", 47913)) {
         Ok(l) => Some(l),
         Err(_) => {
-            use std::io::Write;
+            use std::io::{Read, Write};
+            let mut running = false;
             if let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", 47913)) {
                 let _ = s.write_all(b"show\n");
+                let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut buf = [0u8; 16];
+                if let Ok(n) = s.read(&mut buf) {
+                    running = buf[..n].starts_with(b"gitwatch");
+                }
             }
-            println!("GitWatch 已在运行，已唤出已有窗口");
-            return Ok(());
+            if running {
+                println!("GitWatch 已在运行，已唤出已有窗口");
+                return Ok(());
+            }
+            // 端口被别人占了：放弃单实例检查，照常启动，别让用户打不开程序
+            println!("端口 47913 被占用且不是 GitWatch，本次跳过单实例检查");
+            None
         }
     };
 
@@ -134,7 +145,6 @@ fn update_command(key: &str) -> anyhow::Result<()> {
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("找不到项目 {key}"))?;
     let s = cfg.settings.clone();
-    let path = std::path::PathBuf::from(&p.path);
 
     if p.kind == model::RepoKind::Svn {
         let out = svn::update(&p, &s);
@@ -150,30 +160,32 @@ fn update_command(key: &str) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let dirty = git::dirty_files(&path, &s);
-    let mut stashed = false;
-    if !dirty.is_empty() {
-        let list = dirty.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
-        if s.auto_stash {
-            let st = git::stash_push(&path, &s);
-            if !st.ok {
-                anyhow::bail!("自动 stash 失败: {}", git::first_line(&st.combined()));
-            }
-            stashed = true;
-            println!("已暂存本地改动: {list}");
-        } else {
-            println!("本地有未提交改动，已跳过更新: {list}");
-            return Ok(());
+    // 和界面上的「更新」共用同一条 stash → pull → pop 路径
+    let attempt = git::pull_with_stash(&p, &s);
+    if let Some((is_error, why)) = attempt.skipped {
+        println!("{why}");
+        if is_error {
+            anyhow::bail!("{why}");
         }
+        return Ok(());
     }
-    let out = git::pull_project(&p, &s);
+    if attempt.stash_pop.is_some() {
+        let list = attempt
+            .dirty
+            .iter()
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("已暂存本地改动: {list}");
+    }
+    let out = attempt.pull;
     println!("pull {}", if out.ok { "成功" } else { "失败" });
     let text = out.combined();
     if !text.trim().is_empty() {
         println!("{text}");
     }
-    if stashed {
-        let pop = git::stash_pop(&path, &s);
+    if let Some(pop) = attempt.stash_pop {
         println!("恢复暂存: {}", if pop.ok { "成功" } else { "失败" });
     }
     Ok(())

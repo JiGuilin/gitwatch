@@ -47,7 +47,8 @@ fn sanitize(name: &str) -> String {
             }
         })
         .collect();
-    if s.is_empty() {
+    // 名字直接当目录名用：空名或全是点（"." ".."）会跳出 repos_dir
+    if s.is_empty() || s.chars().all(|c| c == '.') {
         s = "repo".into();
     }
     s
@@ -60,7 +61,7 @@ fn mark_checking(store: &Store, id: u64, on: bool) {
     }
 }
 
-fn apply_result(store: &Store, pid: u64, res: &CheckResult, settings: &Settings) {
+fn apply_result(store: &Store, pid: u64, res: &CheckResult) {
     let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let mut s = store.lock().unwrap();
     let (name, level, msg) = {
@@ -87,7 +88,11 @@ fn apply_result(store: &Store, pid: u64, res: &CheckResult, settings: &Settings)
         }
         p.last_check = now;
         p.checking = false;
-        p.remote_time = res.remote_time.clone();
+        // 检查失败时 remote_time 是空的，别把上次的时间清掉（按更新时间排序会乱）
+        if !res.remote_time.is_empty() {
+            p.remote_time = res.remote_time.clone();
+        }
+        p.refresh_local();
         p.last_error = if res.state == CheckState::Error {
             res.note.clone()
         } else {
@@ -98,7 +103,6 @@ fn apply_result(store: &Store, pid: u64, res: &CheckResult, settings: &Settings)
     for line in res.log_lines.iter() {
         s.log(LogLevel::Info, &name, line.clone());
     }
-    let _ = settings;
 }
 
 fn check_one(settings: &Settings, p: &Project) -> CheckResult {
@@ -176,7 +180,7 @@ pub fn check_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
                 mark_checking(store, p.id, true);
                 ctx.request_repaint();
                 let res = check_one(&settings, &p);
-                apply_result(store, p.id, &res, &settings);
+                apply_result(store, p.id, &res);
                 mark_checking(store, p.id, false);
                 ctx.request_repaint();
             });
@@ -304,7 +308,7 @@ pub fn check_single(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) 
     mark_checking(store, id, true);
     ctx.request_repaint();
     let res = check_one(&settings, &p);
-    apply_result(store, id, &res, &settings);
+    apply_result(store, id, &res);
     saver();
     ctx.request_repaint();
 }
@@ -334,53 +338,48 @@ pub fn update_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
 
     mark_checking(store, id, true);
     ctx.request_repaint();
-    // Git：先看工作区干不干净，避免 pull 被 "would be overwritten" 打断
-    let mut stashed = false;
-    if p.kind == RepoKind::Git {
-        let path = PathBuf::from(&p.path);
-        let dirty = git::dirty_files(&path, &settings);
-        if !dirty.is_empty() {
-            let list = dirty.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
-            if settings.auto_stash {
-                let st = git::stash_push(&path, &settings);
-                if !st.ok {
-                    let mut s = store.lock().unwrap();
-                    s.log(
-                        LogLevel::Error,
-                        &p.name,
-                        format!("自动 stash 失败: {}", git::first_line(&st.combined())),
-                    );
-                    s.busy = false;
-                    return;
-                }
-                stashed = true;
-                let mut s = store.lock().unwrap();
-                s.log(LogLevel::Info, &p.name, format!("已暂存本地改动: {list}"));
-            } else {
-                {
-                    let mut s = store.lock().unwrap();
-                    s.log(
-                        LogLevel::Warn,
-                        &p.name,
-                        format!(
-                            "本地有未提交改动，已跳过更新（{list}）。可在设置里开启「更新前自动 stash」"
-                        ),
-                    );
-                    if let Some(pp) = s.projects.iter_mut().find(|x| x.id == id) {
-                        pp.last_error = format!("本地改动未提交：{list}");
-                    }
-                    s.busy = false;
-                }
-                ctx.request_repaint();
-                return;
+    // 脏文件 → stash → pull → pop 这条路径和命令行 --update 共用
+    let attempt = match p.kind {
+        RepoKind::Svn => git::UpdateAttempt {
+            pull: crate::svn::update(&p, &settings),
+            stash_pop: None,
+            dirty: Vec::new(),
+            skipped: None,
+        },
+        RepoKind::Git => git::pull_with_stash(&p, &settings),
+    };
+    if let Some((is_error, why)) = attempt.skipped {
+        let mut s = store.lock().unwrap();
+        let level = if is_error {
+            LogLevel::Error
+        } else {
+            LogLevel::Warn
+        };
+        s.log(level, &p.name, why.clone());
+        if !is_error {
+            if let Some(pp) = s.projects.iter_mut().find(|x| x.id == id) {
+                pp.last_error = format!("本地改动未提交：{why}");
             }
         }
+        s.busy = false;
+        drop(s);
+        mark_checking(store, id, false);
+        ctx.request_repaint();
+        return;
+    }
+    if attempt.stash_pop.is_some() {
+        let list = attempt
+            .dirty
+            .iter()
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut s = store.lock().unwrap();
+        s.log(LogLevel::Info, &p.name, format!("已暂存本地改动: {list}"));
     }
 
-    let out = match p.kind {
-        RepoKind::Svn => crate::svn::update(&p, &settings),
-        RepoKind::Git => git::pull_project(&p, &settings),
-    };
+    let out = attempt.pull;
     let ok = out.ok;
     let text = out.combined();
     {
@@ -410,9 +409,7 @@ pub fn update_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
         }
         s.busy = false;
     }
-    if stashed {
-        let path = PathBuf::from(&p.path);
-        let pop = git::stash_pop(&path, &settings);
+    if let Some(pop) = attempt.stash_pop {
         let mut s = store.lock().unwrap();
         if pop.ok {
             s.log(LogLevel::Ok, &p.name, "已恢复暂存的本地改动");
@@ -434,7 +431,7 @@ pub fn update_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
         RepoKind::Svn => crate::svn::check_local(&p, &settings),
         RepoKind::Git => git::check_local(&p, &settings),
     };
-    apply_result(store, id, &res, &settings);
+    apply_result(store, id, &res);
     saver();
     ctx.request_repaint();
 }
@@ -511,7 +508,7 @@ pub fn clone_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
                 RepoKind::Svn => crate::svn::check_local(&p2, &settings),
                 RepoKind::Git => git::check_local(&p2, &settings),
             };
-            apply_result(store, id, &res, &settings);
+            apply_result(store, id, &res);
         }
     }
     saver();
@@ -598,8 +595,12 @@ pub fn star_api_url(url: &str) -> Option<String> {
     };
     let mut parts = normalized.split('/').filter(|s| !s.is_empty());
     let host = parts.next()?.to_lowercase();
-    let owner = parts.next()?.to_string();
-    let repo = parts.next()?.trim_end_matches(".git").to_string();
+    let rest: Vec<&str> = parts.collect();
+    if rest.len() < 2 {
+        return None;
+    }
+    let owner = rest[0];
+    let repo = rest[1].trim_end_matches(".git");
     if owner.is_empty() || repo.is_empty() {
         return None;
     }
@@ -610,9 +611,17 @@ pub fn star_api_url(url: &str) -> Option<String> {
         "gitee.com" | "www.gitee.com" => {
             Some(format!("https://gitee.com/api/v5/repos/{owner}/{repo}"))
         }
-        "gitlab.com" | "www.gitlab.com" => Some(format!(
-            "https://gitlab.com/api/v4/projects/{owner}%2F{repo}"
-        )),
+        // GitLab 有子组：owner/sub/repo 整段才算项目路径
+        "gitlab.com" | "www.gitlab.com" => {
+            let mut path: Vec<&str> = rest.clone();
+            if let Some(last) = path.pop() {
+                path.push(last.trim_end_matches(".git"));
+            }
+            Some(format!(
+                "https://gitlab.com/api/v4/projects/{}",
+                path.join("%2F")
+            ))
+        }
         _ => None,
     }
 }
@@ -689,10 +698,8 @@ pub fn stars_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
                     s.log(LogLevel::Info, &p.name, format!("Star 数更新为 {n}"));
                 }
             }
+            // 失败不写 stars_at：一次网络抖动不该把这个项目锁进 6 小时冷却
             Err(e) => {
-                if let Some(pp) = s.projects.iter_mut().find(|x| x.id == id) {
-                    pp.stars_at = stamp;
-                }
                 s.log(LogLevel::Warn, &p.name, format!("Star 数读取失败: {e}"));
             }
         }
@@ -743,34 +750,55 @@ pub fn stars_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
         s.stars_progress = Some((0, total));
     }
     ctx.request_repaint();
-    let mut ok = 0usize;
-    let mut fail = 0usize;
-    for p in todo {
-        let result = fetch_stars(&p);
-        let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        {
-            let mut s = store.lock().unwrap();
-            match result {
-                Ok(n) => {
-                    ok += 1;
-                    if let Some(pp) = s.projects.iter_mut().find(|x| x.id == p.id) {
-                        pp.stars = n;
-                        pp.stars_at = stamp;
+    // 并发跑，别让一轮 19 个项目把唯一的 worker 线程占满
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let done = AtomicUsize::new(0);
+    let ok_n = AtomicUsize::new(0);
+    let fail_n = AtomicUsize::new(0);
+    let next = std::sync::Mutex::new(0usize);
+    let settings = { store.lock().unwrap().settings.clone() };
+    let workers = parallel_of(&settings).min(total.max(1));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let item = {
+                    let mut i = next.lock().unwrap();
+                    if *i >= todo.len() {
+                        None
+                    } else {
+                        let p = todo[*i].clone();
+                        *i += 1;
+                        Some(p)
                     }
-                    s.log(LogLevel::Info, &p.name, format!("Star 数 {n}"));
-                }
-                Err(e) => {
-                    fail += 1;
-                    if let Some(pp) = s.projects.iter_mut().find(|x| x.id == p.id) {
-                        pp.stars_at = stamp;
+                };
+                let Some(p) = item else { break };
+                let result = fetch_stars(&p);
+                let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                {
+                    let mut s = store.lock().unwrap();
+                    match result {
+                        Ok(n) => {
+                            ok_n.fetch_add(1, Ordering::Relaxed);
+                            if let Some(pp) = s.projects.iter_mut().find(|x| x.id == p.id) {
+                                pp.stars = n;
+                                pp.stars_at = stamp;
+                            }
+                            s.log(LogLevel::Info, &p.name, format!("Star 数 {n}"));
+                        }
+                        Err(e) => {
+                            fail_n.fetch_add(1, Ordering::Relaxed);
+                            s.log(LogLevel::Warn, &p.name, format!("Star 数读取失败: {e}"));
+                        }
                     }
-                    s.log(LogLevel::Warn, &p.name, format!("Star 数读取失败: {e}"));
+                    let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    s.stars_progress = Some((finished, total));
                 }
-            }
-            s.stars_progress = Some((ok + fail, total));
+                ctx.request_repaint();
+            });
         }
-        ctx.request_repaint();
-    }
+    });
+    let ok = ok_n.load(Ordering::Relaxed);
+    let fail = fail_n.load(Ordering::Relaxed);
     {
         let mut s = store.lock().unwrap();
         s.stars_progress = None;
@@ -897,14 +925,14 @@ pub fn reset_to_remote(store: &Store, ctx: &egui::Context, saver: &Saver, id: u6
     if ok {
         // 重置完立刻复核，让列表状态跟上
         let res = git::check_local(&p, &settings);
-        apply_result(store, id, &res, &settings);
+        apply_result(store, id, &res);
         saver();
         ctx.request_repaint();
     }
 }
 
-/// 删除项目的本地工作副本（不可恢复）。
-/// 只删「确实是 git/svn 工作副本」的目录，且有未提交改动时直接拒绝，避免误伤。
+/// 删除项目的本地工作副本（不可恢复）。不检查未提交改动（用户要求直接删），
+/// 护栏是：不是盘符根目录、且目录里确实有 .git / .svn。
 pub fn delete_local_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
     let p = {
         let s = store.lock().unwrap();
@@ -941,6 +969,15 @@ pub fn delete_local_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u
         );
         saver();
         ctx.request_repaint();
+        return;
+    }
+    if !path.join(".git").exists() && !path.join(".svn").exists() {
+        let mut s = store.lock().unwrap();
+        s.log(
+            LogLevel::Error,
+            &p.name,
+            format!("拒绝删除 {raw}：目录里没有 .git 或 .svn，不像是仓库"),
+        );
         return;
     }
     match std::fs::remove_dir_all(&path) {
@@ -1017,5 +1054,50 @@ fn next_deadline(store: &Store) -> Instant {
         Instant::now() + Duration::from_secs(3600 * 24 * 365)
     } else {
         Instant::now() + Duration::from_secs(minutes as u64 * 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_keeps_names_inside_the_repos_dir() {
+        assert_eq!(sanitize(".."), "repo");
+        assert_eq!(sanitize("."), "repo");
+        assert_eq!(sanitize(""), "repo");
+        assert_eq!(sanitize("a/b"), "a_b");
+        assert_eq!(sanitize("ok-name_1.2"), "ok-name_1.2");
+    }
+
+    #[test]
+    fn star_api_url_maps_the_three_hosts() {
+        assert_eq!(
+            star_api_url("https://github.com/o/r.git").as_deref(),
+            Some("https://api.github.com/repos/o/r")
+        );
+        assert_eq!(
+            star_api_url("git@gitee.com:o/r.git").as_deref(),
+            Some("https://gitee.com/api/v5/repos/o/r")
+        );
+        assert_eq!(
+            star_api_url("https://gitlab.com/o/sub/r.git").as_deref(),
+            Some("https://gitlab.com/api/v4/projects/o%2Fsub%2Fr")
+        );
+        assert!(star_api_url("https://example.com/o/r").is_none());
+        assert!(star_api_url("").is_none());
+    }
+
+    #[test]
+    fn cooldown_is_six_hours() {
+        let now = chrono::Local::now();
+        let fresh = (now - chrono::Duration::hours(1))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let old = (now - chrono::Duration::hours(7))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        assert!(!stars_cooled_down(&fresh));
+        assert!(stars_cooled_down(&old));
     }
 }

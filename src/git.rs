@@ -53,26 +53,32 @@ pub fn run_cmd(prog: &str, cwd: Option<&Path>, args: &[String], timeout: Duratio
                 ok: false,
                 code: None,
                 stdout: String::new(),
-                stderr: format!("无法启动 git 命令: {e}（请确认 git 已安装并在 PATH 中）"),
+                stderr: format!("无法启动 {prog} 命令: {e}（请确认 {prog} 已安装并在 PATH 中）"),
             }
         }
     };
+    let pid = child.id();
+    // 用通道收输出：万一孙进程还占着管道，也不会把调用线程永久卡住
+    let (pipe_tx, pipe_rx) = std::sync::mpsc::channel::<(bool, Vec<u8>)>();
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
-    let h_out = std::thread::spawn(move || {
+    let tx_out = pipe_tx.clone();
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(p) = out_pipe.as_mut() {
             let _ = p.read_to_end(&mut buf);
         }
-        buf
+        let _ = tx_out.send((false, buf));
     });
-    let h_err = std::thread::spawn(move || {
+    let tx_err = pipe_tx.clone();
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(p) = err_pipe.as_mut() {
             let _ = p.read_to_end(&mut buf);
         }
-        buf
+        let _ = tx_err.send((true, buf));
     });
+    drop(pipe_tx);
 
     let start = Instant::now();
     let mut status = None;
@@ -98,8 +104,26 @@ pub fn run_cmd(prog: &str, cwd: Option<&Path>, args: &[String], timeout: Duratio
         }
     }
 
-    let so = String::from_utf8_lossy(&h_out.join().unwrap_or_default()).to_string();
-    let se = String::from_utf8_lossy(&h_err.join().unwrap_or_default()).to_string();
+    // kill 只杀直接子进程，孙进程（git-remote-https 等）可能还占着管道；
+    // 超时后连带杀掉整棵进程树，收输出最多等 2 秒就放弃。
+    // shortcut: 万一管道仍被占住，那几个读取线程会被丢下（无害的空转），下次进程启动即回收
+    if timed_out {
+        #[cfg(windows)]
+        kill_tree(pid);
+    }
+    let mut out_buf: Vec<u8> = Vec::new();
+    let mut err_buf: Vec<u8> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    for _ in 0..2 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match pipe_rx.recv_timeout(left) {
+            Ok((false, buf)) => out_buf = buf,
+            Ok((true, buf)) => err_buf = buf,
+            Err(_) => break,
+        }
+    }
+    let so = String::from_utf8_lossy(&out_buf).to_string();
+    let se = String::from_utf8_lossy(&err_buf).to_string();
     let code = status.and_then(|s| s.code());
     let mut stderr = se;
     if timed_out {
@@ -111,6 +135,17 @@ pub fn run_cmd(prog: &str, cwd: Option<&Path>, args: &[String], timeout: Duratio
         stdout: so,
         stderr,
     }
+}
+
+#[cfg(windows)]
+fn kill_tree(pid: u32) {
+    use std::os::windows::process::CommandExt;
+    let _ = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .creation_flags(0x0800_0000)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 fn base_args(s: &Settings) -> Vec<String> {
@@ -297,13 +332,13 @@ pub fn check_local(project: &Project, s: &Settings) -> CheckResult {
     }
 
     // fetch
-    let mut fetch_args: Vec<&str> = vec!["fetch"];
+    let mut fetch_args = base_args(s);
+    fetch_args.push("fetch".into());
     for a in split_args(&s.fetch_extra_args) {
-        let leak: &str = Box::leak(a.into_boxed_str());
-        fetch_args.push(leak);
+        fetch_args.push(a);
     }
-    fetch_args.push(remote.as_str());
-    let fetch = run_git(Some(&path), &git_args(s, &fetch_args), timeout_of(s));
+    fetch_args.push(remote.clone());
+    let fetch = run_git(Some(&path), &fetch_args, timeout_of(s));
     if !fetch.ok {
         res.state = CheckState::Error;
         res.note = format!("fetch 失败: {}", first_line(&fetch.combined()));
@@ -349,6 +384,16 @@ pub fn check_local(project: &Project, s: &Settings) -> CheckResult {
         &git_args(s, &["rev-list", "--count", &format!("{upstream}..HEAD")]),
         timeout_of(s),
     );
+    if !behind.ok || !ahead.ok {
+        res.state = CheckState::Error;
+        let why = if behind.ok {
+            ahead.combined()
+        } else {
+            behind.combined()
+        };
+        res.note = format!("统计提交数失败: {}", first_line(&why));
+        return res;
+    }
     let b: i64 = behind.stdout.trim().parse().unwrap_or(0);
     let a: i64 = ahead.stdout.trim().parse().unwrap_or(0);
     res.behind = b;
@@ -518,6 +563,61 @@ pub fn pull_project(project: &Project, s: &Settings) -> GitOut {
     run_git(Some(&path), &git_args(s, &rest), timeout_of(s))
 }
 
+pub struct UpdateAttempt {
+    pub pull: GitOut,
+    pub stash_pop: Option<GitOut>,
+    pub dirty: Vec<String>,
+    /// Some((是否算错误, 说明)) = 根本没跑 pull
+    pub skipped: Option<(bool, String)>,
+}
+
+/// 更新一个 Git 工作副本：脏文件按设置先 stash，pull 完再 pop。
+pub fn pull_with_stash(p: &Project, s: &Settings) -> UpdateAttempt {
+    let path = std::path::PathBuf::from(&p.path);
+    let dirty = dirty_files(&path, s);
+    let list = dirty.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+    let skipped = |is_error: bool, why: String| UpdateAttempt {
+        pull: GitOut {
+            ok: false,
+            code: None,
+            stdout: String::new(),
+            stderr: why.clone(),
+        },
+        stash_pop: None,
+        dirty: dirty.clone(),
+        skipped: Some((is_error, why)),
+    };
+    if dirty.is_empty() {
+        return UpdateAttempt {
+            pull: pull_project(p, s),
+            stash_pop: None,
+            dirty,
+            skipped: None,
+        };
+    }
+    if !s.auto_stash {
+        return skipped(
+            false,
+            format!("本地有未提交改动，已跳过更新（{list}）。可在设置里开启「更新前自动 stash」"),
+        );
+    }
+    let st = stash_push(&path, s);
+    if !st.ok {
+        return skipped(
+            true,
+            format!("自动 stash 失败: {}", first_line(&st.combined())),
+        );
+    }
+    let pull = pull_project(p, s);
+    let pop = stash_pop(&path, s);
+    UpdateAttempt {
+        pull,
+        stash_pop: Some(pop),
+        dirty,
+        skipped: None,
+    }
+}
+
 pub fn clone_project(url: &str, dest: &Path, s: &Settings) -> GitOut {
     let real = effective_url(url, s);
     let dest_s = dest.to_string_lossy().to_string();
@@ -553,4 +653,30 @@ pub fn first_line(s: &str) -> String {
 pub fn git_version() -> String {
     let out = run_git(None, &["--version".to_string()], Duration::from_secs(15));
     out.stdout.trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mirror_prefix_only_touches_http_urls() {
+        let s = Settings {
+            mirror_prefix: "https://gh-proxy.com".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_url("https://github.com/o/r.git", &s),
+            "https://gh-proxy.com/https://github.com/o/r.git"
+        );
+        assert_eq!(
+            effective_url("git@github.com:o/r.git", &s),
+            "git@github.com:o/r.git"
+        );
+        let plain = Settings::default();
+        assert_eq!(
+            effective_url("https://github.com/o/r.git", &plain),
+            "https://github.com/o/r.git"
+        );
+    }
 }

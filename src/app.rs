@@ -222,9 +222,11 @@ impl App {
             let ctx2 = cc.egui_ctx.clone();
             std::thread::spawn(move || {
                 for mut stream in listener.incoming().flatten() {
-                    use std::io::Read;
+                    use std::io::{Read, Write};
                     let mut buf = [0u8; 32];
                     let _ = stream.read(&mut buf);
+                    // 报一下身份，好让新实例确认占着端口的是 GitWatch 而不是别的程序
+                    let _ = stream.write_all(b"gitwatch\n");
                     flag.store(true, std::sync::atomic::Ordering::SeqCst);
                     ctx2.request_repaint();
                 }
@@ -321,6 +323,7 @@ impl App {
             kind: crate::model::detect_kind(&p),
             ..Default::default()
         };
+        proj.refresh_local();
         let id = {
             let mut s = self.shared.lock().unwrap();
             let id = s.projects.iter().map(|p| p.id).max().unwrap_or(0) + 1;
@@ -353,6 +356,7 @@ impl App {
             branch: branch.trim().to_string(),
             ..Default::default()
         };
+        proj.refresh_local();
         let id = {
             let mut s = self.shared.lock().unwrap();
             let id = s.projects.iter().map(|p| p.id).max().unwrap_or(0) + 1;
@@ -391,6 +395,7 @@ impl App {
                 };
                 proj.id = next;
                 next += 1;
+                proj.refresh_local();
                 s.projects.push(proj);
                 added += 1;
             }
@@ -511,10 +516,14 @@ impl App {
             self.inited = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
             let (count, local) = {
-                let s = self.shared.lock().unwrap();
+                let mut s = self.shared.lock().unwrap();
+                // 本地副本是否存在只在这里和检查后刷新，绘制时读缓存，不再每帧 stat 磁盘
+                for p in s.projects.iter_mut() {
+                    p.refresh_local();
+                }
                 (
                     s.projects.len(),
-                    s.projects.iter().filter(|p| p.has_local()).count(),
+                    s.projects.iter().filter(|p| p.local_ok).count(),
                 )
             };
             self.log(
@@ -624,7 +633,8 @@ impl eframe::App for App {
             (
                 s.projects.clone(),
                 s.busy,
-                s.logs.clone(),
+                // 面板最多显示 500 条，别每帧把整份日志（上限 2000 条）复制一遍
+                s.logs[s.logs.len().saturating_sub(500)..].to_vec(),
                 s.last_check_at,
                 s.stars_progress,
             )
@@ -806,7 +816,7 @@ impl eframe::App for App {
                             {
                                 continue;
                             }
-                            let is_local = p.has_local();
+                            let is_local = p.local_ok;
                             if (self.kind_filter == 1 && !is_local)
                                 || (self.kind_filter == 2 && is_local)
                             {
@@ -1136,7 +1146,7 @@ impl eframe::App for App {
                     ui.add_space(4.0);
                     egui::Grid::new("detail").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                         ui.label("类型");
-                        ui.label(if p.has_local() {
+                        ui.label(if p.local_ok {
                             format!("{} · 本地工作副本", p.kind_label())
                         } else if !p.url.is_empty() {
                             format!("{} · URL 跟踪（未克隆到本地）", p.kind_label())
@@ -1272,7 +1282,7 @@ impl eframe::App for App {
                             }
                             self.save_now();
                         }
-                        let can_update = p.has_local();
+                        let can_update = p.local_ok;
                         if ui
                             .add_enabled(!busy && can_update, egui::Button::new("更新（git pull）"))
                             .clicked()
@@ -1285,7 +1295,7 @@ impl eframe::App for App {
                             .on_hover_text("把这个 URL 跟踪项目克隆成本地工作副本")
                             .on_disabled_hover_text(if p.path.trim().is_empty() {
                                 "这个项目没有可用的远程地址"
-                            } else if p.has_local() {
+                            } else if p.local_ok {
                                 "本地项目已有工作副本，无需再克隆"
                             } else {
                                 "本地项目目录不可用；要重新克隆请先移除这个项目"

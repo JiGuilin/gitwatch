@@ -134,7 +134,6 @@ pub struct Settings {
     // 调度
     pub interval_minutes: u32,
     pub check_on_start: bool,
-    pub start_background: bool,
     pub autostart: bool,
     pub on_close: OnClose,
 
@@ -144,7 +143,6 @@ pub struct Settings {
     pub toast_width: f32,
     pub toast_corner: Corner,
     pub toast_max_items: usize,
-    pub toast_only_changes: bool,
 
     // git
     pub git_timeout_secs: u64,
@@ -179,7 +177,6 @@ impl Default for Settings {
         Self {
             interval_minutes: 30,
             check_on_start: true,
-            start_background: false,
             autostart: false,
             on_close: OnClose::Hide,
             toast_enabled: true,
@@ -187,7 +184,6 @@ impl Default for Settings {
             toast_width: 380.0,
             toast_corner: Corner::BottomRight,
             toast_max_items: 6,
-            toast_only_changes: true,
             git_timeout_secs: 180,
             fetch_extra_args: "--prune".into(),
             pull_mode: PullMode::FastForward,
@@ -259,6 +255,9 @@ pub struct Project {
     /// 手动置顶：列表里始终排在最前
     #[serde(default)]
     pub pinned: bool,
+    /// 仅运行时使用：本地副本是否可用（UI 每帧要读，不能每次 stat 磁盘）
+    #[serde(skip)]
+    pub local_ok: bool,
 }
 
 impl Default for Project {
@@ -287,6 +286,7 @@ impl Default for Project {
             stars: 0,
             stars_at: String::new(),
             pinned: false,
+            local_ok: false,
         }
     }
 }
@@ -298,6 +298,11 @@ impl Project {
         }
         let p = Path::new(&self.path);
         p.join(".git").exists() || p.join(".svn").exists()
+    }
+
+    /// 刷新 local_ok 缓存；检查、克隆、删除、加载配置后调用
+    pub fn refresh_local(&mut self) {
+        self.local_ok = self.has_local();
     }
 
     pub fn kind_label(&self) -> &'static str {
@@ -364,5 +369,17 @@ impl Shared {
             let drop_n = self.logs.len() - cap;
             self.logs.drain(0..drop_n);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_sha_truncates_only_long_input() {
+        assert_eq!(short_sha("abcdef1234"), "abcdef1");
+        assert_eq!(short_sha("abc"), "abc");
+        assert_eq!(short_sha("   "), "");
     }
 }
