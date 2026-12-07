@@ -26,14 +26,20 @@
 - **开机自启**：写入 HKCU 的 Run 注册表项，带 `--background` 启动
 - **自定义弹窗**：四角位置、宽度、显示时长、最多列几项、开关；设置页可直接发测试通知
 - **一键更新**：`git pull`，策略可选 `--ff-only` / `--rebase` / `--no-rebase`，输出写进日志
-- **日志**：界面内按项目/关键字过滤、复制、打开文件；同时落盘
+- **列表与排序**：整行点选（手型光标、悬停/选中底色）；右键菜单可置顶、复制名称 / 路径 / 远程地址；
+  排序支持 添加顺序 / 名称 / 远程更新时间 / Star 数 / 落后提交数 / 最近检查，可切换升降序，置顶项永远在最前
+- **Star 数**：选中项目自动读取远程 Star（GitHub / Gitee / GitLab，6 小时冷却），列表显示 1.2k 简写；
+  头部「★ 补齐」可一次性补全所有项目，带 3/7 进度显示
+- **详情页**：提交 / 版本记录与该项目日志分页查看；支持克隆到本地、删除本地文件夹（二次确认、不进回收站）
+- **设置页**：定时检查 / 通知 / Git 行为 / 外观与数据 四个分页，每项带说明，支持「恢复本页默认」
+- **日志**：界面内按项目/关键字过滤、复制、打开文件，可开关自动滚动；同时落盘
 - **适配国内网络**：「忽略 git 代理」开关（失效的 `http.proxy` 会让 fetch 直接失败）、镜像前缀（如 `https://gh-proxy.com/`）
 
 ## 截图
 
-> 占位：把界面截图放到 `docs/screenshot.png` 后替换下面这行。
+![GitWatch 主界面](docs/screenshot.png)
 
-    docs/screenshot.png
+![GitWatch 界面截图](docs/screenshot-2.png)
 
 ## 构建与运行
 
@@ -42,7 +48,7 @@
     git clone https://github.com/JiGuilin/gitwatch.git
     cd gitwatch
     cargo build --release
-    .	argeteleasegitwatch.exe
+    .	argetelease\gitwatch.exe
 
 调试构建带控制台，方便看输出：
 
