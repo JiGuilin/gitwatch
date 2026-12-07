@@ -45,3 +45,8 @@ mod imp {
 }
 
 pub use imp::{apply, enabled};
+
+#[allow(dead_code)]
+pub fn registry_state() -> bool {
+    enabled()
+}

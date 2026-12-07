@@ -33,10 +33,12 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        let mut s = Settings::default();
-        s.repos_dir = default_repos_dir().to_string_lossy().to_string();
+        let settings = Settings {
+            repos_dir: default_repos_dir().to_string_lossy().to_string(),
+            ..Default::default()
+        };
         Self {
-            settings: s,
+            settings,
             projects: Vec::new(),
             next_id: 1,
         }
@@ -70,10 +72,8 @@ pub fn load() -> Config {
             }
             Err(e) => {
                 let _ = fs::rename(&path, path.with_extension("json.bad"));
-                let mut c = Config::default();
-                c.settings.max_logs = 2000;
                 eprintln!("配置文件解析失败({e})，已备份并重建");
-                c
+                Config::default()
             }
         },
         Err(_) => Config::default(),

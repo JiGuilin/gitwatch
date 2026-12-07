@@ -120,6 +120,7 @@ impl App {
         let tx = worker::spawn(shared.clone(), cc.egui_ctx.clone(), saver);
 
         let tray = crate::tray::Tray::new();
+        let registry_autostart = crate::autostart::registry_state();
         let git_ver = git::git_version();
         let mut app = Self {
             shared,
@@ -141,7 +142,9 @@ impl App {
             git_ver,
             inited: false,
         };
+        app.draft.autostart = registry_autostart;
         {
+            const _: () = ();
             let s = app.shared.lock().unwrap();
             app.selected = s.projects.first().map(|p| p.id);
             let msg = format!("GitWatch 启动 · {}", app.git_ver);
@@ -184,9 +187,11 @@ impl App {
             );
             return;
         }
-        let mut proj = Project::default();
-        proj.path = path.clone();
-        proj.name = derive_name_from_path(&path);
+        let mut proj = Project {
+            path: path.clone(),
+            name: derive_name_from_path(&path),
+            ..Default::default()
+        };
         let id = {
             let mut s = self.shared.lock().unwrap();
             let id = s.projects.iter().map(|p| p.id).max().unwrap_or(0) + 1;
@@ -204,14 +209,16 @@ impl App {
         if u.is_empty() {
             return;
         }
-        let mut proj = Project::default();
-        proj.url = u.clone();
-        proj.name = if name.trim().is_empty() {
-            derive_name_from_url(&u)
-        } else {
-            name.trim().to_string()
+        let mut proj = Project {
+            url: u.clone(),
+            name: if name.trim().is_empty() {
+                derive_name_from_url(&u)
+            } else {
+                name.trim().to_string()
+            },
+            branch: branch.trim().to_string(),
+            ..Default::default()
         };
-        proj.branch = branch.trim().to_string();
         let id = {
             let mut s = self.shared.lock().unwrap();
             let id = s.projects.iter().map(|p| p.id).max().unwrap_or(0) + 1;

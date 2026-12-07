@@ -36,7 +36,7 @@ mod imp {
                     rgba[i + 2] = if edge { 84 } else { 104 };
                     rgba[i + 3] = 255;
                     let shaft = dx.abs() < 1.8 && dy > -6.0 && dy < 3.0;
-                    let head = dy >= 3.0 && dy < 6.5 && dx.abs() < (7.0 - dy).max(0.0);
+                    let head = (3.0..6.5).contains(&dy) && dx.abs() < (7.0 - dy).max(0.0);
                     if (shaft || head) && d < 13.0 {
                         rgba[i] = 250;
                         rgba[i + 1] = 250;

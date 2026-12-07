@@ -86,7 +86,7 @@ fn apply_result(store: &Store, pid: u64, res: &CheckResult, settings: &Settings)
     let _ = settings;
 }
 
-fn check_one(store: &Store, settings: &Settings, p: &Project) -> CheckResult {
+fn check_one(settings: &Settings, p: &Project) -> CheckResult {
     let has_local = !p.path.trim().is_empty() && PathBuf::from(&p.path).join(".git").exists();
     if has_local {
         git::check_local(p, settings)
@@ -120,7 +120,7 @@ pub fn check_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
     let mut errors: Vec<String> = Vec::new();
 
     for p in projects.iter().filter(|p| p.enabled) {
-        let res = check_one(store, &settings, p);
+        let res = check_one(&settings, p);
         match res.state {
             CheckState::Behind => changed.push((p.name.clone(), res.behind.max(1))),
             CheckState::Diverged => changed.push((p.name.clone(), res.behind.max(1))),
@@ -191,7 +191,7 @@ pub fn check_single(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) 
         )
     };
     let Some(p) = p else { return };
-    let res = check_one(store, &settings, &p);
+    let res = check_one(&settings, &p);
     apply_result(store, id, &res, &settings);
     saver();
     ctx.request_repaint();
@@ -234,7 +234,7 @@ pub fn update_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
             s.log(
                 LogLevel::Error,
                 &p.name,
-                format!("更新失败: {}", git::first_line(&text)),
+                format!("更新失败(退出码 {:?}): {}", out.code, git::first_line(&text)),
             );
             if !text.trim().is_empty() {
                 s.log(LogLevel::Info, &p.name, text);
