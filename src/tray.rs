@@ -18,7 +18,8 @@ mod imp {
 
     pub struct Tray {
         icon: TrayIcon,
-        alert: std::sync::atomic::AtomicBool,
+        /// 上次显示的数量：只比"有没有"会漏掉 3 → 5 这种变化，tooltip 就一直是旧数
+        count: std::sync::atomic::AtomicUsize,
     }
 
     fn make_icon() -> Icon {
@@ -87,15 +88,15 @@ mod imp {
                 .ok()?;
             Some(Tray {
                 icon,
-                alert: std::sync::atomic::AtomicBool::new(false),
+                count: std::sync::atomic::AtomicUsize::new(usize::MAX),
             })
         }
 
-        /// 有更新时把图标换成琥珀色并在 tooltip 里报数；状态没变就不重复设置
+        /// 有更新时把图标换成琥珀色并在 tooltip 里报数；数量没变就不重复设置
         pub fn set_alert(&self, behind: usize) {
             use std::sync::atomic::Ordering;
             let want = behind > 0;
-            if self.alert.swap(want, Ordering::Relaxed) == want {
+            if self.count.swap(behind, Ordering::Relaxed) == behind {
                 return;
             }
             let tip = if want {

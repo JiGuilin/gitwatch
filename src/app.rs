@@ -789,6 +789,11 @@ impl App {
         };
         match target {
             Some((id, name, behind)) => {
+                // 从托盘点进来就是想看这些项目：顺手把筛选切到「有更新」，
+                // 清掉文字和标签筛选，否则项目被别的筛选挡着，点完看着什么都没发生
+                self.state_filter = 1;
+                self.filter.clear();
+                self.tag_filter.clear();
                 self.selected = Some(id);
                 self.log(
                     LogLevel::Info,
