@@ -254,6 +254,7 @@ fn headless_check() -> anyhow::Result<()> {
         pending_toast: None,
         busy: false,
         last_check_at: None,
+        stars_progress: None,
     };
     let mut changed = 0;
     println!(

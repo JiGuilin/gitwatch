@@ -181,6 +181,7 @@ impl App {
             pending_toast: None,
             busy: false,
             last_check_at: None,
+            stars_progress: None,
         }));
         let store_for_save = shared.clone();
         let saver: worker::Saver = Arc::new(move || {
@@ -612,9 +613,15 @@ impl eframe::App for App {
             self.screen = Some(m);
         }
 
-        let (mut projects, busy, logs, last_check) = {
+        let (mut projects, busy, logs, last_check, stars_progress) = {
             let s = self.shared.lock().unwrap();
-            (s.projects.clone(), s.busy, s.logs.clone(), s.last_check_at)
+            (
+                s.projects.clone(),
+                s.busy,
+                s.logs.clone(),
+                s.last_check_at,
+                s.stars_progress,
+            )
         };
         sort_projects(&mut projects, self.draft.sort_mode, self.draft.sort_desc);
 
@@ -683,6 +690,9 @@ impl eframe::App for App {
                             .saturating_sub(elapsed);
                         status.push_str(&format!(" · 约 {} 分后再查", remain / 60));
                     }
+                    if let Some((done, total)) = stars_progress {
+                        status.push_str(&format!(" · Star {done}/{total}"));
+                    }
                     ui.label(
                         egui::RichText::new(status)
                             .size(12.0)
@@ -721,6 +731,22 @@ impl eframe::App for App {
                                 .size(11.0)
                                 .color(egui::Color32::from_gray(140)),
                         );
+                        let star_label = match stars_progress {
+                            Some((done, total)) => format!("★ {done}/{total}"),
+                            None => "★ 补齐".to_string(),
+                        };
+                        if ui
+                            .add_enabled(
+                                stars_progress.is_none(),
+                                egui::Button::new(star_label).small(),
+                            )
+                            .on_hover_text(
+                                "补齐所有项目的 Star 数：只查没有值或超过 6 小时的项目，已有值的不重复请求",
+                            )
+                            .clicked()
+                        {
+                            let _ = self.tx.send(Cmd::LoadStarsAll);
+                        }
                     });
                 });
                 ui.add_space(2.0);
@@ -824,6 +850,41 @@ impl eframe::App for App {
                             if row_resp.clicked() {
                                 self.selected = Some(p.id);
                             }
+                            row_resp.context_menu(|ui| {
+                                if ui
+                                    .button(if p.pinned { "取消置顶" } else { "置顶" })
+                                    .clicked()
+                                {
+                                    {
+                                        let mut s = self.shared.lock().unwrap();
+                                        if let Some(x) =
+                                            s.projects.iter_mut().find(|x| x.id == p.id)
+                                        {
+                                            x.pinned = !x.pinned;
+                                        }
+                                    }
+                                    self.save_now();
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("复制名称").clicked() {
+                                    ui.ctx().copy_text(p.name.clone());
+                                    ui.close();
+                                }
+                                if ui.button("复制路径").clicked() {
+                                    ui.ctx().copy_text(p.path.clone());
+                                    ui.close();
+                                }
+                                if ui.button("复制远程地址").clicked() {
+                                    ui.ctx().copy_text(p.url.clone());
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("在详情页打开").clicked() {
+                                    self.selected = Some(p.id);
+                                    ui.close();
+                                }
+                            });
                             let mut row = ui.new_child(
                                 egui::UiBuilder::new()
                                     .max_rect(row_rect.shrink2(egui::vec2(6.0, 0.0)))
@@ -837,6 +898,13 @@ impl eframe::App for App {
                                 p.state.color()
                             };
                             row.colored_label(dot, "●");
+                            if p.pinned {
+                                row.label(
+                                    egui::RichText::new("置顶")
+                                        .size(9.0)
+                                        .color(egui::Color32::from_rgb(230, 180, 60)),
+                                );
+                            }
                             let title = if p.name.is_empty() {
                                 "(未命名)"
                             } else {
@@ -1108,6 +1176,19 @@ impl eframe::App for App {
                         if ui.add_enabled(!busy, egui::Button::new("检查此项目")).clicked() {
                             let _ = self.tx.send(Cmd::CheckOne(p.id));
                         }
+                        if ui
+                            .button(if p.pinned { "取消置顶" } else { "置顶" })
+                            .on_hover_text("置顶的项目始终排在列表最前面，不受排序影响")
+                            .clicked()
+                        {
+                            {
+                                let mut s = self.shared.lock().unwrap();
+                                if let Some(x) = s.projects.iter_mut().find(|x| x.id == p.id) {
+                                    x.pinned = !x.pinned;
+                                }
+                            }
+                            self.save_now();
+                        }
                         let can_update = p.has_local();
                         if ui
                             .add_enabled(!busy && can_update, egui::Button::new("更新（git pull）"))
@@ -1306,20 +1387,22 @@ fn sort_projects(list: &mut [Project], mode: u8, desc: bool) {
             (None, None) => Ordering::Equal,
         }
     }
-    match mode {
-        1 => list.sort_by(|a, b| cmp_opt(norm(&a.name), norm(&b.name), desc)),
-        2 => list.sort_by(|a, b| cmp_opt(norm(&a.remote_time), norm(&b.remote_time), desc)),
-        3 => list.sort_by(|a, b| {
-            cmp_opt(
+    let key = |a: &Project, b: &Project| -> std::cmp::Ordering {
+        match mode {
+            1 => cmp_opt(norm(&a.name), norm(&b.name), desc),
+            2 => cmp_opt(norm(&a.remote_time), norm(&b.remote_time), desc),
+            3 => cmp_opt(
                 (a.stars > 0).then_some(a.stars),
                 (b.stars > 0).then_some(b.stars),
                 desc,
-            )
-        }),
-        4 => list.sort_by(|a, b| cmp_opt(Some(a.behind), Some(b.behind), desc)),
-        5 => list.sort_by(|a, b| cmp_opt(norm(&a.last_check), norm(&b.last_check), desc)),
-        _ => {}
-    }
+            ),
+            4 => cmp_opt(Some(a.behind), Some(b.behind), desc),
+            5 => cmp_opt(norm(&a.last_check), norm(&b.last_check), desc),
+            _ => std::cmp::Ordering::Equal,
+        }
+    };
+    // 置顶项永远在最前；同一组内按所选规则排（sort_by 稳定，默认顺序不会被搅乱）
+    list.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| key(a, b)));
 }
 
 fn fmt_stars(n: u64) -> String {

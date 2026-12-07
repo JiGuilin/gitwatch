@@ -256,6 +256,9 @@ pub struct Project {
     /// Star 数的读取时间（YYYY-MM-DD HH:MM:SS）
     #[serde(default)]
     pub stars_at: String,
+    /// 手动置顶：列表里始终排在最前
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 impl Default for Project {
@@ -283,6 +286,7 @@ impl Default for Project {
             notified_error: String::new(),
             stars: 0,
             stars_at: String::new(),
+            pinned: false,
         }
     }
 }
@@ -341,6 +345,8 @@ pub struct Shared {
     pub pending_toast: Option<PendingToast>,
     pub busy: bool,
     pub last_check_at: Option<Instant>,
+    /// Star 补齐进度（已完成, 总数）；None = 没在跑
+    pub stars_progress: Option<(usize, usize)>,
 }
 
 impl Shared {

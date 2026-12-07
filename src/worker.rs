@@ -14,6 +14,7 @@ pub enum Cmd {
     CloneRemote(u64),
     DeleteLocal(u64),
     LoadStars(u64),
+    LoadStarsAll,
     LoadLog(u64),
     Reschedule,
     Shutdown,
@@ -627,19 +628,14 @@ fn stars_cooled_down(ts: &str) -> bool {
         >= 6
 }
 
-/// 用系统自带的 curl 读远程 Star 数；失败只在日志里留一条，不影响其它功能
-pub fn stars_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
-    let p = {
-        let s = store.lock().unwrap();
-        s.projects.iter().find(|x| x.id == id).cloned()
-    };
-    let Some(p) = p else { return };
-    let Some(api) = star_api_url(&p.url) else {
-        return;
-    };
-    if !p.stars_at.is_empty() && !stars_cooled_down(&p.stars_at) {
-        return;
-    }
+fn brief(s: &str) -> String {
+    s.trim().chars().take(160).collect()
+}
+
+/// 调一次远程 API 拿 Star 数；失败给出可读原因
+fn fetch_stars(project: &Project) -> Result<u64, String> {
+    let api =
+        star_api_url(&project.url).ok_or_else(|| "地址不是 GitHub / Gitee / GitLab".to_string())?;
     let args: Vec<String> = vec![
         "-sSL".into(),
         "--max-time".into(),
@@ -651,19 +647,37 @@ pub fn stars_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
         api,
     ];
     let out = git::run_cmd("curl", None, &args, Duration::from_secs(25));
+    if !out.ok {
+        return Err(brief(&out.combined()));
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(out.stdout.trim()).map_err(|_| brief(&out.stdout))?;
+    v.get("stargazers_count")
+        .or_else(|| v.get("stars_count"))
+        .or_else(|| v.get("star_count"))
+        .and_then(|x| x.as_u64())
+        .ok_or_else(|| brief(&out.stdout))
+}
+
+/// 用系统自带的 curl 读远程 Star 数；失败只在日志里留一条，不影响其它功能
+pub fn stars_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
+    let p = {
+        let s = store.lock().unwrap();
+        s.projects.iter().find(|x| x.id == id).cloned()
+    };
+    let Some(p) = p else { return };
+    if star_api_url(&p.url).is_none() {
+        return;
+    }
+    if !p.stars_at.is_empty() && !stars_cooled_down(&p.stars_at) {
+        return;
+    }
+    let result = fetch_stars(&p);
     let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    let parsed = serde_json::from_str::<serde_json::Value>(out.stdout.trim())
-        .ok()
-        .and_then(|v| {
-            v.get("stargazers_count")
-                .or_else(|| v.get("stars_count"))
-                .or_else(|| v.get("star_count"))
-                .and_then(|x| x.as_u64())
-        });
     {
         let mut s = store.lock().unwrap();
-        match parsed {
-            Some(n) => {
+        match result {
+            Ok(n) => {
                 let mut changed = false;
                 if let Some(pp) = s.projects.iter_mut().find(|x| x.id == id) {
                     changed = pp.stars != n;
@@ -674,18 +688,96 @@ pub fn stars_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
                     s.log(LogLevel::Info, &p.name, format!("Star 数更新为 {n}"));
                 }
             }
-            None => {
+            Err(e) => {
                 if let Some(pp) = s.projects.iter_mut().find(|x| x.id == id) {
                     pp.stars_at = stamp;
                 }
-                let note = if out.ok {
-                    out.stdout.trim().chars().take(120).collect::<String>()
-                } else {
-                    git::first_line(&out.combined())
-                };
-                s.log(LogLevel::Warn, &p.name, format!("Star 数读取失败: {note}"));
+                s.log(LogLevel::Warn, &p.name, format!("Star 数读取失败: {e}"));
             }
         }
+    }
+    saver();
+    ctx.request_repaint();
+}
+
+/// 补齐所有项目的 Star 数：只查「还没有值」或「超过 6 小时」的
+pub fn stars_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
+    let all: Vec<Project> = {
+        let s = store.lock().unwrap();
+        s.projects.clone()
+    };
+    let mut todo: Vec<Project> = Vec::new();
+    let mut skipped = 0usize;
+    for p in all {
+        if star_api_url(&p.url).is_none() {
+            skipped += 1;
+            continue;
+        }
+        if p.stars > 0 && !p.stars_at.is_empty() && !stars_cooled_down(&p.stars_at) {
+            skipped += 1;
+            continue;
+        }
+        todo.push(p);
+    }
+    if todo.is_empty() {
+        let mut s = store.lock().unwrap();
+        s.log(
+            LogLevel::Info,
+            "Star",
+            format!("无需补齐：{skipped} 个项目都不支持查询或刚查过"),
+        );
+        return;
+    }
+    {
+        let mut s = store.lock().unwrap();
+        s.log(
+            LogLevel::Info,
+            "Star",
+            format!("开始补齐 Star 数：{} 个待查，{skipped} 个跳过", todo.len()),
+        );
+    }
+    let total = todo.len();
+    {
+        let mut s = store.lock().unwrap();
+        s.stars_progress = Some((0, total));
+    }
+    ctx.request_repaint();
+    let mut ok = 0usize;
+    let mut fail = 0usize;
+    for p in todo {
+        let result = fetch_stars(&p);
+        let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        {
+            let mut s = store.lock().unwrap();
+            match result {
+                Ok(n) => {
+                    ok += 1;
+                    if let Some(pp) = s.projects.iter_mut().find(|x| x.id == p.id) {
+                        pp.stars = n;
+                        pp.stars_at = stamp;
+                    }
+                    s.log(LogLevel::Info, &p.name, format!("Star 数 {n}"));
+                }
+                Err(e) => {
+                    fail += 1;
+                    if let Some(pp) = s.projects.iter_mut().find(|x| x.id == p.id) {
+                        pp.stars_at = stamp;
+                    }
+                    s.log(LogLevel::Warn, &p.name, format!("Star 数读取失败: {e}"));
+                }
+            }
+            s.stars_progress = Some((ok + fail, total));
+        }
+        ctx.request_repaint();
+    }
+    {
+        let mut s = store.lock().unwrap();
+        s.stars_progress = None;
+        s.log(
+            LogLevel::Ok,
+            "Star",
+            format!("Star 补齐完成：成功 {ok}，失败 {fail}，跳过 {skipped}"),
+        );
     }
     saver();
     ctx.request_repaint();
@@ -776,6 +868,7 @@ pub fn spawn(store: Store, ctx: egui::Context, saver: Saver) -> mpsc::Sender<Cmd
                 Ok(Cmd::CloneRemote(id)) => clone_one(&store, &ctx, &saver, id),
                 Ok(Cmd::DeleteLocal(id)) => delete_local_one(&store, &ctx, &saver, id),
                 Ok(Cmd::LoadStars(id)) => stars_one(&store, &ctx, &saver, id),
+                Ok(Cmd::LoadStarsAll) => stars_all(&store, &ctx, &saver),
                 Ok(Cmd::LoadLog(id)) => load_log(&store, &ctx, id),
                 Ok(Cmd::Reschedule) => {
                     deadline = next_deadline(&store);
