@@ -885,9 +885,38 @@ impl eframe::App for App {
                                     ui.close();
                                 }
                             });
+                            // 状态文字单独占右侧一块，长名字只会被截断，压不到状态
+                            let (status_text, status_color) = if p.checking {
+                                ("正在检查…", egui::Color32::from_rgb(122, 170, 247))
+                            } else {
+                                (p.state.label(), p.state.color())
+                            };
+                            let status_w = (text_width(ui, status_text, 11.0) + 4.0)
+                                .min(row_rect.width() * 0.4);
+                            let mut tail = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(egui::Rect::from_min_max(
+                                        egui::pos2(row_rect.right() - 6.0 - status_w, row_rect.top()),
+                                        egui::pos2(row_rect.right() - 6.0, row_rect.bottom()),
+                                    ))
+                                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                            );
+                            tail.style_mut().interaction.selectable_labels = false;
+                            tail.label(
+                                egui::RichText::new(status_text)
+                                    .size(11.0)
+                                    .color(status_color),
+                            );
+
                             let mut row = ui.new_child(
                                 egui::UiBuilder::new()
-                                    .max_rect(row_rect.shrink2(egui::vec2(6.0, 0.0)))
+                                    .max_rect(egui::Rect::from_min_max(
+                                        egui::pos2(row_rect.left() + 6.0, row_rect.top()),
+                                        egui::pos2(
+                                            row_rect.right() - 6.0 - status_w - 6.0,
+                                            row_rect.bottom(),
+                                        ),
+                                    ))
                                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
                             );
                             // 行内文字不参与文本选择，否则悬停会变成 I 形光标
@@ -905,20 +934,6 @@ impl eframe::App for App {
                                         .color(egui::Color32::from_rgb(230, 180, 60)),
                                 );
                             }
-                            let title = if p.name.is_empty() {
-                                "(未命名)"
-                            } else {
-                                p.name.as_str()
-                            };
-                            let title_color = if sel {
-                                row.visuals().strong_text_color()
-                            } else {
-                                row.visuals().text_color()
-                            };
-                            row.add(
-                                egui::Label::new(egui::RichText::new(title).color(title_color))
-                                    .truncate(),
-                            );
                             let kind = p.kind_label();
                             let (tag, tag_color) = if is_local {
                                 (
@@ -933,25 +948,41 @@ impl eframe::App for App {
                             } else {
                                 ("无效".to_string(), egui::Color32::from_rgb(200, 120, 120))
                             };
+                            let star_text = if p.stars > 0 {
+                                Some(format!("★{}", fmt_stars(p.stars)))
+                            } else {
+                                None
+                            };
+                            // 先量出副标签的宽度，剩下的宽度才留给名字
+                            let tag_w = text_width(&row, &tag, 9.0) + 8.0;
+                            let star_w = star_text
+                                .as_ref()
+                                .map(|s| text_width(&row, s, 9.0) + 8.0)
+                                .unwrap_or(0.0);
+                            let name_w = (row.available_width() - tag_w - star_w).max(36.0);
+                            let title = if p.name.is_empty() {
+                                "(未命名)"
+                            } else {
+                                p.name.as_str()
+                            };
+                            let title_color = if sel {
+                                row.visuals().strong_text_color()
+                            } else {
+                                row.visuals().text_color()
+                            };
+                            row.add_sized(
+                                [name_w, 16.0],
+                                egui::Label::new(egui::RichText::new(title).color(title_color))
+                                    .truncate(),
+                            );
                             row.label(egui::RichText::new(tag).size(9.0).color(tag_color));
-                            if p.stars > 0 {
+                            if let Some(star) = star_text {
                                 row.label(
-                                    egui::RichText::new(format!("★{}", fmt_stars(p.stars)))
+                                    egui::RichText::new(star)
                                         .size(9.0)
                                         .color(egui::Color32::from_rgb(210, 170, 70)),
                                 );
                             }
-                            row.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let (text, color) = if p.checking {
-                                        ("正在检查…", egui::Color32::from_rgb(122, 170, 247))
-                                    } else {
-                                        (p.state.label(), p.state.color())
-                                    };
-                                    ui.label(egui::RichText::new(text).size(11.0).color(color));
-                                },
-                            );
                         }
                         if shown == 0 {
                             ui.add_space(10.0);
@@ -1403,6 +1434,17 @@ fn sort_projects(list: &mut [Project], mode: u8, desc: bool) {
     };
     // 置顶项永远在最前；同一组内按所选规则排（sort_by 稳定，默认顺序不会被搅乱）
     list.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| key(a, b)));
+}
+
+fn text_width(ui: &egui::Ui, text: &str, size: f32) -> f32 {
+    ui.painter()
+        .layout_no_wrap(
+            text.to_owned(),
+            egui::FontId::proportional(size),
+            egui::Color32::WHITE,
+        )
+        .size()
+        .x
 }
 
 fn fmt_stars(n: u64) -> String {
