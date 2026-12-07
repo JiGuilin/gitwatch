@@ -1,0 +1,132 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod autostart;
+mod config;
+mod git;
+mod logging;
+mod model;
+mod tray;
+mod worker;
+
+use model::{CheckState, LogLevel, Shared};
+
+fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let has = |name: &str| args.iter().any(|a| a == name);
+
+    if has("--selftest") {
+        return selftest();
+    }
+    if has("--check") {
+        return headless_check();
+    }
+    if has("--help") || has("-h") {
+        println!("GitWatch 0.1.0");
+        println!("  (无参数)     启动图形界面");
+        println!("  --background 启动并隐藏主窗口，仅在托盘/后台运行");
+        println!("  --check      无界面检查一遍所有项目并打印结果");
+        println!("  --selftest   自检（不检查网络）");
+        return Ok(());
+    }
+
+    let background = has("--background") || has("-b");
+    let cfg = config::load();
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_inner_size([1120.0, 740.0])
+            .with_min_inner_size([880.0, 560.0])
+            .with_title("GitWatch · 仓库更新监视"),
+        ..Default::default()
+    };
+    let r = eframe::run_native(
+        "GitWatch",
+        options,
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, cfg, background)))),
+    );
+    r.map_err(|e| anyhow::anyhow!("界面启动失败: {e}"))
+}
+
+fn selftest() -> anyhow::Result<()> {
+    println!("== GitWatch 自检 ==");
+    println!("版本       : {}", env!("CARGO_PKG_VERSION"));
+    println!("配置目录   : {}", config::data_dir().display());
+    println!("配置文件   : {}", config::config_path().display());
+    println!("日志文件   : {}", logging::log_file_path().display());
+    println!("git 版本   : {}", git::git_version());
+    let cfg = config::load();
+    println!(
+        "已加载项目 : {} 个（间隔 {} 分钟，弹窗 {} 秒，位置 {}）",
+        cfg.projects.len(),
+        cfg.settings.interval_minutes,
+        cfg.settings.toast_seconds,
+        cfg.settings.toast_corner.label()
+    );
+    for p in cfg.projects.iter() {
+        let local = p.has_local();
+        println!(
+            "  - {:<24} local={:<5} branch={:<10} {}",
+            p.name,
+            local,
+            if p.branch.is_empty() {
+                "auto"
+            } else {
+                p.branch.as_str()
+            },
+            if local {
+                p.path.as_str()
+            } else {
+                p.url.as_str()
+            }
+        );
+    }
+    let next_id = cfg.projects.iter().map(|p| p.id).max().unwrap_or(0) + 1;
+    config::save(&config::Config {
+        settings: cfg.settings.clone(),
+        projects: cfg.projects.clone(),
+        next_id,
+    })?;
+    println!("配置回写   : OK");
+    println!("自检完成");
+    Ok(())
+}
+
+fn headless_check() -> anyhow::Result<()> {
+    let cfg = config::load();
+    let settings = cfg.settings.clone();
+    let mut shared = Shared {
+        settings: settings.clone(),
+        projects: Vec::new(),
+        logs: Vec::new(),
+        pending_toast: None,
+        busy: false,
+        last_check_at: None,
+    };
+    let mut changed = 0;
+    println!(
+        "检查 {} 个项目…",
+        cfg.projects.iter().filter(|p| p.enabled).count()
+    );
+    for p in cfg.projects.iter().filter(|p| p.enabled) {
+        let res = if p.has_local() {
+            git::check_local(p, &settings)
+        } else if !p.url.is_empty() {
+            git::check_remote(p, &settings)
+        } else {
+            continue;
+        };
+        let tag = match res.state {
+            CheckState::Behind | CheckState::Diverged => {
+                changed += 1;
+                "更新"
+            }
+            CheckState::UpToDate => "最新",
+            CheckState::Error => "错误",
+            _ => "其它",
+        };
+        println!("  [{tag}] {:<24} {}", p.name, res.note);
+        shared.log(LogLevel::Info, &p.name, res.note.clone());
+    }
+    println!("完成：{changed} 个项目有更新");
+    Ok(())
+}

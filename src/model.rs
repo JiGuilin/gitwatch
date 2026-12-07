@@ -1,0 +1,277 @@
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::time::Instant;
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum CheckState {
+    #[default]
+    Unknown,
+    UpToDate,
+    Behind,
+    Ahead,
+    Diverged,
+    NoLocal,
+    Error,
+}
+
+impl CheckState {
+    pub fn label(self) -> &'static str {
+        match self {
+            CheckState::Unknown => "未检查",
+            CheckState::UpToDate => "已是最新",
+            CheckState::Behind => "有更新",
+            CheckState::Ahead => "本地领先",
+            CheckState::Diverged => "已分叉",
+            CheckState::NoLocal => "仅远程跟踪",
+            CheckState::Error => "检查失败",
+        }
+    }
+    pub fn color(self) -> egui::Color32 {
+        match self {
+            CheckState::UpToDate => egui::Color32::from_rgb(64, 178, 108),
+            CheckState::Behind => egui::Color32::from_rgb(232, 146, 44),
+            CheckState::Ahead => egui::Color32::from_rgb(76, 154, 232),
+            CheckState::Diverged => egui::Color32::from_rgb(196, 108, 214),
+            CheckState::NoLocal => egui::Color32::from_rgb(140, 140, 150),
+            CheckState::Error => egui::Color32::from_rgb(226, 84, 84),
+            CheckState::Unknown => egui::Color32::from_rgb(140, 140, 150),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum LogLevel {
+    #[default]
+    Info,
+    Ok,
+    Warn,
+    Error,
+}
+
+impl LogLevel {
+    pub fn tag(self) -> &'static str {
+        match self {
+            LogLevel::Info => "信息",
+            LogLevel::Ok => "成功",
+            LogLevel::Warn => "警告",
+            LogLevel::Error => "错误",
+        }
+    }
+    pub fn color(self) -> egui::Color32 {
+        match self {
+            LogLevel::Info => egui::Color32::from_rgb(170, 175, 185),
+            LogLevel::Ok => egui::Color32::from_rgb(96, 196, 130),
+            LogLevel::Warn => egui::Color32::from_rgb(232, 170, 60),
+            LogLevel::Error => egui::Color32::from_rgb(232, 96, 96),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct LogEntry {
+    pub ts: String,
+    pub level: LogLevel,
+    pub scope: String,
+    pub msg: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Corner {
+    BottomRight,
+    BottomLeft,
+    TopRight,
+    TopLeft,
+}
+
+impl Corner {
+    pub fn label(self) -> &'static str {
+        match self {
+            Corner::BottomRight => "右下角",
+            Corner::BottomLeft => "左下角",
+            Corner::TopRight => "右上角",
+            Corner::TopLeft => "左上角",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PullMode {
+    FastForward,
+    Rebase,
+    Merge,
+}
+
+impl PullMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            PullMode::FastForward => "仅快进 (-ff-only)",
+            PullMode::Rebase => "变基 (--rebase)",
+            PullMode::Merge => "合并 (--no-rebase)",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OnClose {
+    Hide,
+    Minimize,
+    Exit,
+}
+
+impl OnClose {
+    pub fn label(self) -> &'static str {
+        match self {
+            OnClose::Hide => "隐藏到托盘（后台继续检查）",
+            OnClose::Minimize => "最小化到任务栏",
+            OnClose::Exit => "直接退出",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    // 调度
+    pub interval_minutes: u32,
+    pub check_on_start: bool,
+    pub start_background: bool,
+    pub autostart: bool,
+    pub on_close: OnClose,
+
+    // 通知
+    pub toast_enabled: bool,
+    pub toast_seconds: u32,
+    pub toast_width: f32,
+    pub toast_corner: Corner,
+    pub toast_max_items: usize,
+    pub toast_only_changes: bool,
+
+    // git
+    pub git_timeout_secs: u64,
+    pub fetch_extra_args: String,
+    pub pull_mode: PullMode,
+    pub bypass_proxy: bool,
+    pub mirror_prefix: String,
+
+    // 外观 / 数据
+    pub font_path: String,
+    pub dark: bool,
+    pub max_logs: usize,
+    pub repos_dir: String,
+    pub auto_clone_on_add: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            interval_minutes: 30,
+            check_on_start: true,
+            start_background: false,
+            autostart: false,
+            on_close: OnClose::Hide,
+            toast_enabled: true,
+            toast_seconds: 10,
+            toast_width: 380.0,
+            toast_corner: Corner::BottomRight,
+            toast_max_items: 6,
+            toast_only_changes: true,
+            git_timeout_secs: 180,
+            fetch_extra_args: "--prune".into(),
+            pull_mode: PullMode::FastForward,
+            bypass_proxy: true,
+            mirror_prefix: String::new(),
+            font_path: String::new(),
+            dark: true,
+            max_logs: 2000,
+            repos_dir: String::new(),
+            auto_clone_on_add: false,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct Project {
+    pub id: u64,
+    pub name: String,
+    pub url: String,
+    pub path: String,
+    pub branch: String,
+    pub enabled: bool,
+    pub state: CheckState,
+    pub behind: i64,
+    pub ahead: i64,
+    pub local_head: String,
+    pub remote_head: String,
+    pub last_check: String,
+    pub last_error: String,
+}
+
+impl Default for Project {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            name: String::new(),
+            url: String::new(),
+            path: String::new(),
+            branch: String::new(),
+            enabled: true,
+            state: CheckState::Unknown,
+            behind: 0,
+            ahead: 0,
+            local_head: String::new(),
+            remote_head: String::new(),
+            last_check: String::new(),
+            last_error: String::new(),
+        }
+    }
+}
+
+impl Project {
+    pub fn has_local(&self) -> bool {
+        !self.path.is_empty() && Path::new(&self.path).join(".git").exists()
+    }
+}
+
+pub fn short_sha(s: &str) -> String {
+    let t = s.trim();
+    if t.len() > 7 {
+        t[..7].to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PendingToast {
+    pub title: String,
+    pub lines: Vec<String>,
+    pub has_error: bool,
+}
+
+pub struct Shared {
+    pub settings: Settings,
+    pub projects: Vec<Project>,
+    pub logs: Vec<LogEntry>,
+    pub pending_toast: Option<PendingToast>,
+    pub busy: bool,
+    pub last_check_at: Option<Instant>,
+}
+
+impl Shared {
+    pub fn log(&mut self, level: LogLevel, scope: &str, msg: impl Into<String>) {
+        let entry = LogEntry {
+            ts: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            level,
+            scope: scope.to_string(),
+            msg: msg.into(),
+        };
+        crate::logging::append_file(&entry);
+        self.logs.push(entry);
+        let cap = self.settings.max_logs.max(100);
+        if self.logs.len() > cap {
+            let drop_n = self.logs.len() - cap;
+            self.logs.drain(0..drop_n);
+        }
+    }
+}

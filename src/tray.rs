@@ -1,0 +1,105 @@
+#[cfg(windows)]
+mod imp {
+    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+    use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+
+    pub const ID_SHOW: &str = "show";
+    pub const ID_CHECK: &str = "check";
+    pub const ID_QUIT: &str = "quit";
+
+    #[derive(Clone, Copy, Debug)]
+    pub enum Action {
+        Show,
+        CheckNow,
+        Quit,
+    }
+
+    pub struct Tray {
+        _icon: TrayIcon,
+    }
+
+    fn make_icon() -> Icon {
+        let size = 32u32;
+        let mut rgba = vec![0u8; (size * size * 4) as usize];
+        let cx = 15.5f32;
+        let cy = 15.5f32;
+        for y in 0..size {
+            for x in 0..size {
+                let dx = x as f32 - cx;
+                let dy = y as f32 - cy;
+                let d = (dx * dx + dy * dy).sqrt();
+                let i = ((y * size + x) * 4) as usize;
+                if d <= 15.0 {
+                    let edge = d > 13.5;
+                    rgba[i] = if edge { 30 } else { 46 };
+                    rgba[i + 1] = if edge { 130 } else { 168 };
+                    rgba[i + 2] = if edge { 84 } else { 104 };
+                    rgba[i + 3] = 255;
+                    let shaft = dx.abs() < 1.8 && dy > -6.0 && dy < 3.0;
+                    let head = dy >= 3.0 && dy < 6.5 && dx.abs() < (7.0 - dy).max(0.0);
+                    if (shaft || head) && d < 13.0 {
+                        rgba[i] = 250;
+                        rgba[i + 1] = 250;
+                        rgba[i + 2] = 250;
+                    }
+                }
+            }
+        }
+        Icon::from_rgba(rgba, size, size).expect("icon")
+    }
+
+    impl Tray {
+        pub fn new() -> Option<Tray> {
+            let menu = Menu::new();
+            let show = MenuItem::with_id(ID_SHOW, "显示主界面", true, None);
+            let check = MenuItem::with_id(ID_CHECK, "立即检查", true, None);
+            let quit = MenuItem::with_id(ID_QUIT, "退出 GitWatch", true, None);
+            let sep = PredefinedMenuItem::separator();
+            let _ = menu.append(&show);
+            let _ = menu.append(&check);
+            let _ = menu.append(&sep);
+            let _ = menu.append(&quit);
+            let icon = TrayIconBuilder::new()
+                .with_tooltip("GitWatch · 仓库更新监视")
+                .with_icon(make_icon())
+                .with_menu(Box::new(menu))
+                .build()
+                .ok()?;
+            Some(Tray { _icon: icon })
+        }
+    }
+
+    pub fn poll() -> Vec<Action> {
+        let mut out = Vec::new();
+        while let Ok(ev) = MenuEvent::receiver().try_recv() {
+            match ev.id.0.as_str() {
+                ID_SHOW => out.push(Action::Show),
+                ID_CHECK => out.push(Action::CheckNow),
+                ID_QUIT => out.push(Action::Quit),
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+#[cfg(not(windows))]
+mod imp {
+    #[derive(Clone, Copy, Debug)]
+    pub enum Action {
+        Show,
+        CheckNow,
+        Quit,
+    }
+    pub struct Tray;
+    impl Tray {
+        pub fn new() -> Option<Tray> {
+            None
+        }
+    }
+    pub fn poll() -> Vec<Action> {
+        Vec::new()
+    }
+}
+
+pub use imp::{poll, Action, Tray};

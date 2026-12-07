@@ -1,0 +1,55 @@
+name: Bug 报告
+description: 报告 GitWatch 运行中的问题
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。请尽量填完整，尤其是日志片段。
+  - type: input
+    id: version
+    attributes:
+      label: GitWatch 版本
+      placeholder: 0.1.0（程序标题栏或 --version）
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: 系统
+      options:
+        - Windows 11
+        - Windows 10
+        - 其它
+    validations:
+      required: true
+  - type: dropdown
+    id: project_kind
+    attributes:
+      label: 项目类型
+      options:
+        - 本地已 clone 的目录
+        - 远程 URL（未克隆）
+        - 两者都有
+  - type: textarea
+    id: what
+    attributes:
+      label: 现象与期望
+      description: 实际发生了什么？你期望它怎样？
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 添加项目 ...
+        2. 点「立即检查」...
+        3. 看到 ...
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志
+      description: 从 %APPDATA%\GitWatch\logs\gitwatch.log 里贴相关片段（注意脱敏仓库地址）
+      render: text
