@@ -258,6 +258,9 @@ pub struct Project {
     /// 仅运行时使用：本地副本是否可用（UI 每帧要读，不能每次 stat 磁盘）
     #[serde(skip)]
     pub local_ok: bool,
+    /// 仅运行时使用：上次 Star 读取失败的时间，用于 5 分钟短冷却
+    #[serde(skip)]
+    pub stars_failed_at: String,
 }
 
 impl Default for Project {
@@ -287,6 +290,7 @@ impl Default for Project {
             stars_at: String::new(),
             pinned: false,
             local_ok: false,
+            stars_failed_at: String::new(),
         }
     }
 }

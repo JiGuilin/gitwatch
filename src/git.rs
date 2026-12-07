@@ -113,24 +113,36 @@ pub fn run_cmd(prog: &str, cwd: Option<&Path>, args: &[String], timeout: Duratio
     }
     let mut out_buf: Vec<u8> = Vec::new();
     let mut err_buf: Vec<u8> = Vec::new();
+    let mut got_out = false;
+    let mut got_err = false;
     let deadline = Instant::now() + Duration::from_secs(2);
     for _ in 0..2 {
         let left = deadline.saturating_duration_since(Instant::now());
         match pipe_rx.recv_timeout(left) {
-            Ok((false, buf)) => out_buf = buf,
-            Ok((true, buf)) => err_buf = buf,
+            Ok((false, buf)) => {
+                out_buf = buf;
+                got_out = true;
+            }
+            Ok((true, buf)) => {
+                err_buf = buf;
+                got_err = true;
+            }
             Err(_) => break,
         }
     }
+    // 没收到完整输出就等于命令结果不可信，别让调用方拿空 stdout 当「什么都没变」
+    let complete = got_out && got_err;
     let so = String::from_utf8_lossy(&out_buf).to_string();
     let se = String::from_utf8_lossy(&err_buf).to_string();
     let code = status.and_then(|s| s.code());
     let mut stderr = se;
     if timed_out {
         stderr.push_str(&format!("\n命令超时（>{}s）已终止", timeout.as_secs()));
+    } else if !complete {
+        stderr.push_str("\n命令输出读取超时，结果不可信");
     }
     GitOut {
-        ok: !timed_out && code == Some(0),
+        ok: !timed_out && complete && code == Some(0),
         code,
         stdout: so,
         stderr,

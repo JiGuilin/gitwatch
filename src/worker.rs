@@ -638,6 +638,18 @@ fn stars_cooled_down(ts: &str) -> bool {
         >= 6
 }
 
+/// 上次读取失败是否还在 5 分钟短冷却内（只在内存里，不落盘，不影响手动批量补齐）
+fn stars_failed_recently(ts: &str) -> bool {
+    let Ok(t) = chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%d %H:%M:%S") else {
+        return false;
+    };
+    chrono::Local::now()
+        .naive_local()
+        .signed_duration_since(t)
+        .num_minutes()
+        < 5
+}
+
 fn brief(s: &str) -> String {
     s.trim().chars().take(160).collect()
 }
@@ -682,6 +694,9 @@ pub fn stars_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
     if !p.stars_at.is_empty() && !stars_cooled_down(&p.stars_at) {
         return;
     }
+    if stars_failed_recently(&p.stars_failed_at) {
+        return;
+    }
     let result = fetch_stars(&p);
     let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     {
@@ -693,13 +708,17 @@ pub fn stars_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
                     changed = pp.stars != n;
                     pp.stars = n;
                     pp.stars_at = stamp;
+                    pp.stars_failed_at.clear();
                 }
                 if changed {
                     s.log(LogLevel::Info, &p.name, format!("Star 数更新为 {n}"));
                 }
             }
-            // 失败不写 stars_at：一次网络抖动不该把这个项目锁进 6 小时冷却
+            // 失败不写 stars_at（那是 6 小时冷却）；只记 5 分钟短冷却，免得每次选中都重试
             Err(e) => {
+                if let Some(pp) = s.projects.iter_mut().find(|x| x.id == id) {
+                    pp.stars_failed_at = stamp;
+                }
                 s.log(LogLevel::Warn, &p.name, format!("Star 数读取失败: {e}"));
             }
         }
@@ -782,11 +801,15 @@ pub fn stars_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
                             if let Some(pp) = s.projects.iter_mut().find(|x| x.id == p.id) {
                                 pp.stars = n;
                                 pp.stars_at = stamp;
+                                pp.stars_failed_at.clear();
                             }
                             s.log(LogLevel::Info, &p.name, format!("Star 数 {n}"));
                         }
                         Err(e) => {
                             fail_n.fetch_add(1, Ordering::Relaxed);
+                            if let Some(pp) = s.projects.iter_mut().find(|x| x.id == p.id) {
+                                pp.stars_failed_at = stamp;
+                            }
                             s.log(LogLevel::Warn, &p.name, format!("Star 数读取失败: {e}"));
                         }
                     }
@@ -961,6 +984,7 @@ pub fn delete_local_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u
         if let Some(pp) = s.projects.iter_mut().find(|x| x.id == id) {
             pp.path.clear();
             pp.state = CheckState::Unknown;
+            pp.refresh_local();
         }
         s.log(
             LogLevel::Warn,
@@ -993,6 +1017,7 @@ pub fn delete_local_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u
                 pp.last_error.clear();
                 pp.last_check.clear();
                 pp.checking = false;
+                pp.refresh_local();
             }
             s.log(LogLevel::Ok, &p.name, format!("已删除本地文件夹 {raw}"));
         }
@@ -1099,5 +1124,41 @@ mod tests {
             .to_string();
         assert!(!stars_cooled_down(&fresh));
         assert!(stars_cooled_down(&old));
+    }
+
+    #[test]
+    fn pull_with_stash_skips_a_dirty_tree_when_stash_is_off() {
+        // 没装 git 的环境直接跳过，别让这条测试无缘无故红
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("gitwatch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let inited = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&dir)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(inited, "git init 失败");
+        std::fs::write(dir.join("dirty.txt"), "x").unwrap();
+
+        let p = Project {
+            path: dir.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let s = Settings::default(); // auto_stash 默认关
+        let attempt = git::pull_with_stash(&p, &s);
+        let (is_error, why) = attempt.skipped.expect("脏工作区应当跳过更新");
+        assert!(!is_error);
+        assert!(why.contains("dirty.txt"), "提示应带上脏文件: {why}");
+        assert!(!attempt.pull.ok);
+        assert!(attempt.stash_pop.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

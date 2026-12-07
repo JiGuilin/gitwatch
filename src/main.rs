@@ -163,10 +163,10 @@ fn update_command(key: &str) -> anyhow::Result<()> {
     // 和界面上的「更新」共用同一条 stash → pull → pop 路径
     let attempt = git::pull_with_stash(&p, &s);
     if let Some((is_error, why)) = attempt.skipped {
-        println!("{why}");
         if is_error {
             anyhow::bail!("{why}");
         }
+        println!("{why}");
         return Ok(());
     }
     if attempt.stash_pop.is_some() {
