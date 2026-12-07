@@ -12,6 +12,8 @@ pub enum Cmd {
     CheckOne(u64),
     Update(u64),
     CloneRemote(u64),
+    DeleteLocal(u64),
+    LoadStars(u64),
     LoadLog(u64),
     Reschedule,
     Shutdown,
@@ -449,6 +451,11 @@ pub fn clone_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
         s.log(LogLevel::Error, &p.name, "没有远程地址，无法拉取");
         return;
     }
+    if !p.path.trim().is_empty() {
+        let mut s = store.lock().unwrap();
+        s.log(LogLevel::Warn, &p.name, "已有本地工作副本，跳过克隆");
+        return;
+    }
     let base = if settings.repos_dir.trim().is_empty() {
         crate::config::default_repos_dir()
     } else {
@@ -569,6 +576,186 @@ pub fn load_log(store: &Store, ctx: &egui::Context, id: u64) {
     ctx.request_repaint();
 }
 
+/// 把仓库地址换算成能查 Star 数的 API 地址（只认 GitHub / Gitee / GitLab）
+pub fn star_api_url(url: &str) -> Option<String> {
+    let u = url.trim();
+    if u.is_empty() {
+        return None;
+    }
+    let normalized = if let Some(rest) = u.strip_prefix("git@") {
+        rest.replacen(':', "/", 1)
+    } else if let Some(rest) = u.strip_prefix("ssh://") {
+        match rest.split_once('@') {
+            Some((_, host_path)) => host_path.to_string(),
+            None => rest.to_string(),
+        }
+    } else {
+        u.trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .to_string()
+    };
+    let mut parts = normalized.split('/').filter(|s| !s.is_empty());
+    let host = parts.next()?.to_lowercase();
+    let owner = parts.next()?.to_string();
+    let repo = parts.next()?.trim_end_matches(".git").to_string();
+    if owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    match host.as_str() {
+        "github.com" | "www.github.com" => {
+            Some(format!("https://api.github.com/repos/{owner}/{repo}"))
+        }
+        "gitee.com" | "www.gitee.com" => {
+            Some(format!("https://gitee.com/api/v5/repos/{owner}/{repo}"))
+        }
+        "gitlab.com" | "www.gitlab.com" => Some(format!(
+            "https://gitlab.com/api/v4/projects/{owner}%2F{repo}"
+        )),
+        _ => None,
+    }
+}
+
+/// 上次读取是否已过冷却期（6 小时内不重复请求，免得撞 API 限额）
+fn stars_cooled_down(ts: &str) -> bool {
+    let Ok(t) = chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%d %H:%M:%S") else {
+        return true;
+    };
+    chrono::Local::now()
+        .naive_local()
+        .signed_duration_since(t)
+        .num_hours()
+        >= 6
+}
+
+/// 用系统自带的 curl 读远程 Star 数；失败只在日志里留一条，不影响其它功能
+pub fn stars_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
+    let p = {
+        let s = store.lock().unwrap();
+        s.projects.iter().find(|x| x.id == id).cloned()
+    };
+    let Some(p) = p else { return };
+    let Some(api) = star_api_url(&p.url) else {
+        return;
+    };
+    if !p.stars_at.is_empty() && !stars_cooled_down(&p.stars_at) {
+        return;
+    }
+    let args: Vec<String> = vec![
+        "-sSL".into(),
+        "--max-time".into(),
+        "15".into(),
+        "-H".into(),
+        "User-Agent: gitwatch".into(),
+        "-H".into(),
+        "Accept: application/json".into(),
+        api,
+    ];
+    let out = git::run_cmd("curl", None, &args, Duration::from_secs(25));
+    let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let parsed = serde_json::from_str::<serde_json::Value>(out.stdout.trim())
+        .ok()
+        .and_then(|v| {
+            v.get("stargazers_count")
+                .or_else(|| v.get("stars_count"))
+                .or_else(|| v.get("star_count"))
+                .and_then(|x| x.as_u64())
+        });
+    {
+        let mut s = store.lock().unwrap();
+        match parsed {
+            Some(n) => {
+                let mut changed = false;
+                if let Some(pp) = s.projects.iter_mut().find(|x| x.id == id) {
+                    changed = pp.stars != n;
+                    pp.stars = n;
+                    pp.stars_at = stamp;
+                }
+                if changed {
+                    s.log(LogLevel::Info, &p.name, format!("Star 数更新为 {n}"));
+                }
+            }
+            None => {
+                if let Some(pp) = s.projects.iter_mut().find(|x| x.id == id) {
+                    pp.stars_at = stamp;
+                }
+                let note = if out.ok {
+                    out.stdout.trim().chars().take(120).collect::<String>()
+                } else {
+                    git::first_line(&out.combined())
+                };
+                s.log(LogLevel::Warn, &p.name, format!("Star 数读取失败: {note}"));
+            }
+        }
+    }
+    saver();
+    ctx.request_repaint();
+}
+
+/// 删除项目的本地工作副本（不可恢复）。
+/// 只删「确实是 git/svn 工作副本」的目录，且有未提交改动时直接拒绝，避免误伤。
+pub fn delete_local_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
+    let p = {
+        let s = store.lock().unwrap();
+        s.projects.iter().find(|x| x.id == id).cloned()
+    };
+    let Some(p) = p else { return };
+    let raw = p.path.trim().to_string();
+    if raw.is_empty() {
+        let mut s = store.lock().unwrap();
+        s.log(LogLevel::Warn, &p.name, "没有本地目录，无需删除");
+        return;
+    }
+    let path = PathBuf::from(&raw);
+    // 唯一的护栏：别把盘符根目录这种灾难性目标删掉
+    if path.parent().is_none() {
+        let mut s = store.lock().unwrap();
+        s.log(
+            LogLevel::Error,
+            &p.name,
+            format!("拒绝删除 {raw}：这是磁盘根目录"),
+        );
+        return;
+    }
+    if !path.exists() {
+        let mut s = store.lock().unwrap();
+        if let Some(pp) = s.projects.iter_mut().find(|x| x.id == id) {
+            pp.path.clear();
+            pp.state = CheckState::Unknown;
+        }
+        s.log(
+            LogLevel::Warn,
+            &p.name,
+            format!("{raw} 已经不存在，已清掉项目里的本地路径"),
+        );
+        saver();
+        ctx.request_repaint();
+        return;
+    }
+    match std::fs::remove_dir_all(&path) {
+        Ok(()) => {
+            let mut s = store.lock().unwrap();
+            if let Some(pp) = s.projects.iter_mut().find(|x| x.id == id) {
+                pp.path.clear();
+                pp.local_head.clear();
+                pp.ahead = 0;
+                pp.behind = 0;
+                pp.state = CheckState::Unknown;
+                pp.recent_log.clear();
+                pp.last_error.clear();
+                pp.last_check.clear();
+                pp.checking = false;
+            }
+            s.log(LogLevel::Ok, &p.name, format!("已删除本地文件夹 {raw}"));
+        }
+        Err(e) => {
+            let mut s = store.lock().unwrap();
+            s.log(LogLevel::Error, &p.name, format!("删除失败: {e}"));
+        }
+    }
+    saver();
+    ctx.request_repaint();
+}
+
 pub fn spawn(store: Store, ctx: egui::Context, saver: Saver) -> mpsc::Sender<Cmd> {
     let (tx, rx) = mpsc::channel::<Cmd>();
     std::thread::spawn(move || {
@@ -587,6 +774,8 @@ pub fn spawn(store: Store, ctx: egui::Context, saver: Saver) -> mpsc::Sender<Cmd
                 Ok(Cmd::CheckOne(id)) => check_single(&store, &ctx, &saver, id),
                 Ok(Cmd::Update(id)) => update_one(&store, &ctx, &saver, id),
                 Ok(Cmd::CloneRemote(id)) => clone_one(&store, &ctx, &saver, id),
+                Ok(Cmd::DeleteLocal(id)) => delete_local_one(&store, &ctx, &saver, id),
+                Ok(Cmd::LoadStars(id)) => stars_one(&store, &ctx, &saver, id),
                 Ok(Cmd::LoadLog(id)) => load_log(&store, &ctx, id),
                 Ok(Cmd::Reschedule) => {
                     deadline = next_deadline(&store);

@@ -26,6 +26,9 @@ pub struct App {
     show_add: bool,
     show_settings: bool,
     settings_tab: u8,
+    detail_tab: u8,
+    confirm_delete: Option<u64>,
+    delete_ack: bool,
     add_input: String,
     add_name: String,
     add_branch: String,
@@ -236,6 +239,9 @@ impl App {
             show_add: false,
             show_settings: false,
             settings_tab: 0,
+            detail_tab: 0,
+            confirm_delete: None,
+            delete_ack: false,
             add_input: String::new(),
             add_name: String::new(),
             add_branch: String::new(),
@@ -606,10 +612,11 @@ impl eframe::App for App {
             self.screen = Some(m);
         }
 
-        let (projects, busy, logs, last_check) = {
+        let (mut projects, busy, logs, last_check) = {
             let s = self.shared.lock().unwrap();
             (s.projects.clone(), s.busy, s.logs.clone(), s.last_check_at)
         };
+        sort_projects(&mut projects, self.draft.sort_mode, self.draft.sort_desc);
 
         egui::Panel::top("top").show(ui, |ui| {
             ui.add_space(4.0);
@@ -692,37 +699,85 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.button("＋ 添加").clicked() {
+                    if ui
+                        .button("＋ 添加")
+                        .on_hover_text("也可以直接把文件夹拖进窗口")
+                        .clicked()
+                    {
                         self.show_add = true;
                     }
-                    if ui.button("扫描目录").clicked() {
+                    if ui
+                        .button("扫描目录")
+                        .on_hover_text("按「扫描深度」递归找出该目录下的仓库")
+                        .clicked()
+                    {
                         if let Some(dir) = pick_folder() {
                             self.scan_dir(dir);
                         }
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{} 个", projects.len()))
+                                .size(11.0)
+                                .color(egui::Color32::from_gray(140)),
+                        );
+                    });
                 });
-                ui.label(
-                    egui::RichText::new("也可把文件夹直接拖进来")
-                        .size(11.0)
-                        .color(egui::Color32::from_gray(130)),
-                );
-                ui.add_space(4.0);
+                ui.add_space(2.0);
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.kind_filter, 0, "全部");
                     ui.selectable_value(&mut self.kind_filter, 1, "本地");
                     ui.selectable_value(&mut self.kind_filter, 2, "URL");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let arrow = if self.draft.sort_desc { "↓" } else { "↑" };
+                        if ui
+                            .small_button(arrow)
+                            .on_hover_text(if self.draft.sort_desc {
+                                "当前降序（新的 / 大的在前），点击切成升序"
+                            } else {
+                                "当前升序（旧的 / 小的在前），点击切成降序"
+                            })
+                            .clicked()
+                        {
+                            self.draft.sort_desc = !self.draft.sort_desc;
+                        }
+                        egui::ComboBox::from_id_salt("sort_mode")
+                            .selected_text(sort_label(self.draft.sort_mode))
+                            .width(112.0)
+                            .show_ui(ui, |ui| {
+                                for (v, label) in [
+                                    (0u8, "添加顺序"),
+                                    (1, "名称"),
+                                    (2, "远程更新时间"),
+                                    (3, "Star 数"),
+                                    (4, "落后提交数"),
+                                    (5, "最近检查"),
+                                ] {
+                                    ui.selectable_value(&mut self.draft.sort_mode, v, label);
+                                }
+                            });
+                    });
                 });
                 ui.add_space(2.0);
-                let w = ui.available_width();
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.filter)
-                        .hint_text("筛选项目…")
-                        .desired_width(w),
-                );
+                ui.horizontal(|ui| {
+                    let reserve = if self.filter.is_empty() { 0.0 } else { 26.0 };
+                    let w = (ui.available_width() - reserve).max(80.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.filter)
+                            .hint_text("筛选项目…")
+                            .desired_width(w),
+                    );
+                    if !self.filter.is_empty()
+                        && ui.small_button("✕").on_hover_text("清空筛选").clicked()
+                    {
+                        self.filter.clear();
+                    }
+                });
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
                         let f = self.filter.trim().to_lowercase();
                         let mut shown = 0usize;
                         for p in projects.iter() {
@@ -741,52 +796,107 @@ impl eframe::App for App {
                             }
                             shown += 1;
                             let sel = self.selected == Some(p.id);
-                            ui.horizontal(|ui| {
-                                let dot = if p.checking {
-                                    egui::Color32::from_rgb(122, 170, 247)
+                            // 整行可点：先占一整行矩形，点行内任何位置都算选中
+                            let row_h = ui.spacing().interact_size.y.max(22.0);
+                            let (row_rect, row_resp) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), row_h),
+                                egui::Sense::click(),
+                            );
+                            let row_resp = row_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if sel || row_resp.hovered() {
+                                let bg = if sel {
+                                    ui.visuals().selection.bg_fill
                                 } else {
-                                    p.state.color()
+                                    ui.visuals().widgets.hovered.weak_bg_fill
                                 };
-                                ui.colored_label(dot, "●");
-                                let title = if p.name.is_empty() {
-                                    "(未命名)"
-                                } else {
-                                    p.name.as_str()
-                                };
-                                if ui.selectable_label(sel, title).clicked() {
-                                    self.selected = Some(p.id);
-                                }
-                                let kind = p.kind_label();
-                                let (tag, tag_color) = if is_local {
-                                    (
-                                        format!("本地·{kind}"),
-                                        egui::Color32::from_rgb(96, 176, 128),
-                                    )
-                                } else if !p.url.is_empty() {
-                                    (
-                                        format!("URL·{kind}"),
-                                        egui::Color32::from_rgb(108, 156, 226),
-                                    )
-                                } else {
-                                    ("无效".to_string(), egui::Color32::from_rgb(200, 120, 120))
-                                };
-                                ui.label(egui::RichText::new(tag).size(9.0).color(tag_color));
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let (text, color) = if p.checking {
-                                            ("正在检查…", egui::Color32::from_rgb(122, 170, 247))
-                                        } else {
-                                            (p.state.label(), p.state.color())
-                                        };
-                                        ui.label(egui::RichText::new(text).size(11.0).color(color));
-                                    },
+                                ui.painter().rect_filled(row_rect, 4.0, bg);
+                            }
+                            let tip = if p.path.is_empty() {
+                                p.url.clone()
+                            } else {
+                                p.path.clone()
+                            };
+                            let row_resp = if tip.is_empty() {
+                                row_resp
+                            } else {
+                                row_resp.on_hover_text(tip)
+                            };
+                            if row_resp.clicked() {
+                                self.selected = Some(p.id);
+                            }
+                            let mut row = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(row_rect.shrink2(egui::vec2(6.0, 0.0)))
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            );
+                            // 行内文字不参与文本选择，否则悬停会变成 I 形光标
+                            row.style_mut().interaction.selectable_labels = false;
+                            let dot = if p.checking {
+                                egui::Color32::from_rgb(122, 170, 247)
+                            } else {
+                                p.state.color()
+                            };
+                            row.colored_label(dot, "●");
+                            let title = if p.name.is_empty() {
+                                "(未命名)"
+                            } else {
+                                p.name.as_str()
+                            };
+                            let title_color = if sel {
+                                row.visuals().strong_text_color()
+                            } else {
+                                row.visuals().text_color()
+                            };
+                            row.add(
+                                egui::Label::new(egui::RichText::new(title).color(title_color))
+                                    .truncate(),
+                            );
+                            let kind = p.kind_label();
+                            let (tag, tag_color) = if is_local {
+                                (
+                                    format!("本地·{kind}"),
+                                    egui::Color32::from_rgb(96, 176, 128),
+                                )
+                            } else if !p.url.is_empty() {
+                                (
+                                    format!("URL·{kind}"),
+                                    egui::Color32::from_rgb(108, 156, 226),
+                                )
+                            } else {
+                                ("无效".to_string(), egui::Color32::from_rgb(200, 120, 120))
+                            };
+                            row.label(egui::RichText::new(tag).size(9.0).color(tag_color));
+                            if p.stars > 0 {
+                                row.label(
+                                    egui::RichText::new(format!("★{}", fmt_stars(p.stars)))
+                                        .size(9.0)
+                                        .color(egui::Color32::from_rgb(210, 170, 70)),
                                 );
-                            });
+                            }
+                            row.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let (text, color) = if p.checking {
+                                        ("正在检查…", egui::Color32::from_rgb(122, 170, 247))
+                                    } else {
+                                        (p.state.label(), p.state.color())
+                                    };
+                                    ui.label(egui::RichText::new(text).size(11.0).color(color));
+                                },
+                            );
                         }
                         if shown == 0 {
                             ui.add_space(10.0);
-                            ui.label(egui::RichText::new("还没有项目，点“＋ 添加项目”").size(12.0));
+                            let hint = if projects.is_empty() {
+                                "还没有项目：点「＋ 添加」，或把文件夹拖进来"
+                            } else {
+                                "没有匹配的项目，试试清空筛选或换个类型"
+                            };
+                            ui.label(
+                                egui::RichText::new(hint)
+                                    .size(12.0)
+                                    .color(egui::Color32::from_gray(140)),
+                            );
                         }
                     });
             });
@@ -822,6 +932,9 @@ impl eframe::App for App {
                     if ui.button("清空").clicked() {
                         self.shared.lock().unwrap().logs.clear();
                     }
+                    ui.separator();
+                    ui.checkbox(&mut self.draft.log_autoscroll, "自动滚动")
+                        .on_hover_text("新日志进来自动停在最新一条；取消后可以往回翻看更早的记录");
                 });
                 ui.separator();
                 let log_area = egui::ScrollArea::vertical()
@@ -872,6 +985,7 @@ impl eframe::App for App {
             self.last_selected = self.selected;
             if let Some(id) = self.selected {
                 let _ = self.tx.send(Cmd::LoadLog(id));
+                let _ = self.tx.send(Cmd::LoadStars(id));
             }
         }
 
@@ -912,6 +1026,41 @@ impl eframe::App for App {
                         ui.end_row();
                         ui.label("远程地址");
                         ui.label(if p.url.is_empty() { "—" } else { p.url.as_str() });
+                        ui.end_row();
+                        ui.label("Star");
+                        ui.horizontal(|ui| {
+                            if p.stars > 0 {
+                                ui.label(
+                                    egui::RichText::new(format!("★ {}", p.stars))
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(230, 180, 60)),
+                                )
+                                .on_hover_text(format!(
+                                    "{} 个 Star（{}）",
+                                    p.stars,
+                                    fmt_stars(p.stars)
+                                ));
+                            } else {
+                                ui.label(
+                                    egui::RichText::new("—").color(egui::Color32::from_gray(130)),
+                                );
+                            }
+                            if !p.stars_at.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(format!("更新于 {}", p.stars_at))
+                                        .size(11.0)
+                                        .color(egui::Color32::from_gray(140)),
+                                );
+                            }
+                            if worker::star_api_url(&p.url).is_some()
+                                && ui
+                                    .small_button("刷新")
+                                    .on_hover_text("重新读取远程 Star 数")
+                                    .clicked()
+                            {
+                                let _ = self.tx.send(Cmd::LoadStars(p.id));
+                            }
+                        });
                         ui.end_row();
                         ui.label("本地目录");
                         ui.label(if p.path.is_empty() { "—（尚未克隆）" } else { p.path.as_str() });
@@ -966,8 +1115,17 @@ impl eframe::App for App {
                         {
                             let _ = self.tx.send(Cmd::Update(p.id));
                         }
+                        let can_clone = p.path.trim().is_empty() && !p.url.is_empty();
                         if ui
-                            .add_enabled(!busy && !p.url.is_empty(), egui::Button::new("克隆到本地"))
+                            .add_enabled(!busy && can_clone, egui::Button::new("克隆到本地"))
+                            .on_hover_text("把这个 URL 跟踪项目克隆成本地工作副本")
+                            .on_disabled_hover_text(if p.path.trim().is_empty() {
+                                "这个项目没有可用的远程地址"
+                            } else if p.has_local() {
+                                "本地项目已有工作副本，无需再克隆"
+                            } else {
+                                "本地项目目录不可用；要重新克隆请先移除这个项目"
+                            })
                             .clicked()
                         {
                             let _ = self.tx.send(Cmd::CloneRemote(p.id));
@@ -984,6 +1142,21 @@ impl eframe::App for App {
                         if ui.button("移除").clicked() {
                             self.remove(p.id);
                         }
+                        if ui
+                            .add_enabled(
+                                can_update && !busy,
+                                egui::Button::new(
+                                    egui::RichText::new("删除本地文件夹")
+                                        .color(egui::Color32::from_rgb(232, 96, 96)),
+                                ),
+                            )
+                            .on_hover_text("整个删掉磁盘上的工作副本；项目仍留在列表里，需要时可以重新克隆")
+                            .on_disabled_hover_text("这个项目没有本地工作副本")
+                            .clicked()
+                        {
+                            self.confirm_delete = Some(p.id);
+                            self.delete_ack = false;
+                        }
                     });
                     ui.add_space(4.0);
                     let mut enabled = p.enabled;
@@ -998,44 +1171,60 @@ impl eframe::App for App {
                     }
                     ui.separator();
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("最近的提交 / 版本").size(12.0).strong());
-                        if ui.button("刷新").clicked() {
-                            let _ = self.tx.send(Cmd::LoadLog(p.id));
-                        }
-                    });
-                    egui::ScrollArea::vertical()
-                        .id_salt("recent_log")
-                        .max_height(170.0)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            if p.recent_log.is_empty() {
-                                ui.label(
-                                    egui::RichText::new("（加载中或暂无记录）")
-                                        .size(11.0)
-                                        .color(egui::Color32::from_gray(130)),
-                                );
-                            } else {
-                                for line in p.recent_log.iter() {
-                                    ui.label(
-                                        egui::RichText::new(line)
-                                            .monospace()
-                                            .size(11.0)
-                                            .color(egui::Color32::from_gray(200)),
-                                    );
-                                }
+                        ui.selectable_value(
+                            &mut self.detail_tab,
+                            0,
+                            egui::RichText::new("最近的提交 / 版本").size(12.0),
+                        );
+                        ui.selectable_value(
+                            &mut self.detail_tab,
+                            1,
+                            egui::RichText::new("该项目最近日志").size(12.0),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if self.detail_tab == 0
+                                && ui
+                                    .button("刷新")
+                                    .on_hover_text("重新读取该仓库最近的提交 / 版本记录")
+                                    .clicked()
+                            {
+                                let _ = self.tx.send(Cmd::LoadLog(p.id));
                             }
                         });
-                    ui.separator();
-                    ui.label(egui::RichText::new("该项目最近日志").size(12.0).strong());
-                    let proj_area = egui::ScrollArea::vertical()
-                        .id_salt("project_log")
-                        .auto_shrink([false, false]);
-                    let proj_area = if self.draft.log_autoscroll {
-                        proj_area.vertical_scroll_offset(0.0)
+                    });
+                    ui.add_space(2.0);
+                    if self.detail_tab == 0 {
+                        egui::ScrollArea::vertical()
+                            .id_salt("recent_log")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if p.recent_log.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new("（加载中或暂无记录）")
+                                            .size(11.0)
+                                            .color(egui::Color32::from_gray(130)),
+                                    );
+                                } else {
+                                    for line in p.recent_log.iter() {
+                                        ui.label(
+                                            egui::RichText::new(line)
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(egui::Color32::from_gray(200)),
+                                        );
+                                    }
+                                }
+                            });
                     } else {
-                        proj_area
-                    };
-                    proj_area.show(ui, |ui| {
+                        let proj_area = egui::ScrollArea::vertical()
+                            .id_salt("project_log")
+                            .auto_shrink([false, false]);
+                        let proj_area = if self.draft.log_autoscroll {
+                            proj_area.vertical_scroll_offset(0.0)
+                        } else {
+                            proj_area
+                        };
+                        proj_area.show(ui, |ui| {
                             let mut count = 0;
                             for e in logs.iter().rev() {
                                 if e.scope != p.name {
@@ -1043,9 +1232,15 @@ impl eframe::App for App {
                                 }
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(
-                                        egui::RichText::new(&e.ts).size(11.0).color(egui::Color32::from_gray(120)),
+                                        egui::RichText::new(&e.ts)
+                                            .size(11.0)
+                                            .color(egui::Color32::from_gray(120)),
                                     );
-                                    ui.label(egui::RichText::new(e.level.tag()).size(11.0).color(e.level.color()));
+                                    ui.label(
+                                        egui::RichText::new(e.level.tag())
+                                            .size(11.0)
+                                            .color(e.level.color()),
+                                    );
                                     ui.label(egui::RichText::new(&e.msg).size(12.0));
                                 });
                                 count += 1;
@@ -1055,21 +1250,89 @@ impl eframe::App for App {
                             }
                             if count == 0 {
                                 ui.label(
-                                    egui::RichText::new("暂无日志").size(12.0).color(egui::Color32::from_gray(130)),
+                                    egui::RichText::new("暂无日志")
+                                        .size(12.0)
+                                        .color(egui::Color32::from_gray(130)),
                                 );
                             }
                         });
+                    }
                 }
             }
         });
 
         self.settings_window(&ctx);
         self.add_window(&ctx);
+        self.delete_window(&ctx);
         self.toast_window(&ctx);
     }
 }
 
 const SETTINGS_TABS: [&str; 4] = ["定时检查", "通知", "Git 行为", "外观与数据"];
+
+fn sort_label(mode: u8) -> &'static str {
+    match mode {
+        1 => "名称",
+        2 => "远程更新时间",
+        3 => "Star 数",
+        4 => "落后提交数",
+        5 => "最近检查",
+        _ => "添加顺序",
+    }
+}
+
+/// 排序项目列表；没有值的（从未检查、没读到 Star）永远垫底，方向只影响有值的项
+fn sort_projects(list: &mut [Project], mode: u8, desc: bool) {
+    fn norm(s: &str) -> Option<String> {
+        let t = s.trim();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t.to_lowercase())
+        }
+    }
+    fn cmp_opt<T: Ord>(a: Option<T>, b: Option<T>, desc: bool) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (a, b) {
+            (Some(x), Some(y)) => {
+                if desc {
+                    y.cmp(&x)
+                } else {
+                    x.cmp(&y)
+                }
+            }
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        }
+    }
+    match mode {
+        1 => list.sort_by(|a, b| cmp_opt(norm(&a.name), norm(&b.name), desc)),
+        2 => list.sort_by(|a, b| cmp_opt(norm(&a.remote_time), norm(&b.remote_time), desc)),
+        3 => list.sort_by(|a, b| {
+            cmp_opt(
+                (a.stars > 0).then_some(a.stars),
+                (b.stars > 0).then_some(b.stars),
+                desc,
+            )
+        }),
+        4 => list.sort_by(|a, b| cmp_opt(Some(a.behind), Some(b.behind), desc)),
+        5 => list.sort_by(|a, b| cmp_opt(norm(&a.last_check), norm(&b.last_check), desc)),
+        _ => {}
+    }
+}
+
+fn fmt_stars(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}m", n as f64 / 1_000_000.0)
+    } else if n >= 10_000 {
+        format!("{}k", n / 1_000)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
 
 fn settings_hint(ui: &mut egui::Ui, text: impl Into<String>) {
     ui.label(
@@ -1584,6 +1847,91 @@ impl App {
         self.draft = d;
         install_fonts(ctx, &self.draft.font_path);
         self.log(LogLevel::Info, "设置", "已恢复全部默认设置");
+    }
+
+    fn delete_window(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.confirm_delete else {
+            return;
+        };
+        let target = {
+            let s = self.shared.lock().unwrap();
+            s.projects
+                .iter()
+                .find(|x| x.id == id)
+                .map(|p| (p.name.clone(), p.path.clone()))
+        };
+        let Some((name, path)) = target else {
+            self.confirm_delete = None;
+            return;
+        };
+        let mut open = true;
+        let mut cancel = false;
+        let mut confirm = false;
+        egui::Window::new("删除本地文件夹")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(520.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new("会把磁盘上的工作副本整个删掉，删了就找不回来。").strong(),
+                );
+                ui.add_space(4.0);
+                egui::Grid::new("del_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("项目");
+                        ui.label(if name.is_empty() {
+                            "(未命名)"
+                        } else {
+                            name.as_str()
+                        });
+                        ui.end_row();
+                        ui.label("目录");
+                        ui.label(egui::RichText::new(&path).monospace().size(12.0));
+                        ui.end_row();
+                        ui.label("删除后");
+                        ui.label("项目仍留在列表里，可以重新克隆或移除");
+                        ui.end_row();
+                    });
+                ui.add_space(6.0);
+                settings_hint(ui, "未提交的改动会跟着目录一起删掉，不进回收站。");
+                ui.add_space(6.0);
+                ui.checkbox(&mut self.delete_ack, "我确认删除这个目录");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            self.delete_ack,
+                            egui::Button::new(
+                                egui::RichText::new("删除")
+                                    .color(egui::Color32::from_rgb(232, 96, 96)),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if confirm {
+            let _ = self.tx.send(Cmd::DeleteLocal(id));
+            self.log(
+                LogLevel::Info,
+                name.as_str(),
+                format!("开始删除本地文件夹 {path}"),
+            );
+            self.confirm_delete = None;
+            self.delete_ack = false;
+        } else if cancel || !open {
+            self.confirm_delete = None;
+            self.delete_ack = false;
+        }
     }
 
     fn add_window(&mut self, ctx: &egui::Context) {

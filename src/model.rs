@@ -166,6 +166,12 @@ pub struct Settings {
     pub scan_depth: u32,
     /// 并发检查仓库数，0 = 自动
     pub check_parallelism: u32,
+    /// 项目列表排序方式：0 添加顺序 / 1 名称 / 2 远程更新时间 / 3 Star 数 / 4 落后提交数 / 5 最近检查
+    #[serde(default)]
+    pub sort_mode: u8,
+    /// 排序方向：true 降序（新的/大的在前）
+    #[serde(default)]
+    pub sort_desc: bool,
 }
 
 impl Default for Settings {
@@ -196,6 +202,8 @@ impl Default for Settings {
             auto_clone_on_add: false,
             scan_depth: 3,
             check_parallelism: 4,
+            sort_mode: 0,
+            sort_desc: true,
         }
     }
 }
@@ -242,6 +250,12 @@ pub struct Project {
     /// 上次已通知过的错误文本（用于通知去重）
     #[serde(default)]
     pub notified_error: String,
+    /// 远程仓库的 Star 数（0 = 未知/未获取）
+    #[serde(default)]
+    pub stars: u64,
+    /// Star 数的读取时间（YYYY-MM-DD HH:MM:SS）
+    #[serde(default)]
+    pub stars_at: String,
 }
 
 impl Default for Project {
@@ -267,6 +281,8 @@ impl Default for Project {
             last_update: String::new(),
             notified_remote_head: String::new(),
             notified_error: String::new(),
+            stars: 0,
+            stars_at: String::new(),
         }
     }
 }
