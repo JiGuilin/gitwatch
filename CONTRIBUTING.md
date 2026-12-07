@@ -8,7 +8,7 @@
 
 ## 本地开发
 
-    git clone https://github.com/<your-name>/gitwatch.git
+    git clone https://github.com/JiGuilin/gitwatch.git
     cd gitwatch
     cargo build
     cargo run

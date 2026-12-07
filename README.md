@@ -3,9 +3,13 @@
 > Windows 桌面端小工具：定时检查一批 git 仓库（GitHub / Gitee / GitLab / 任意远程）有没有新提交，
 > 有更新就在屏幕角落弹窗提醒，可一键更新，全程留日志。Rust + eframe/egui，单文件 exe。
 
+[![ci](https://github.com/JiGuilin/gitwatch/actions/workflows/ci.yml/badge.svg)](https://github.com/JiGuilin/gitwatch/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/JiGuilin/gitwatch?sort=semver)](https://github.com/JiGuilin/gitwatch/releases)
+[![license](https://img.shields.io/github/license/JiGuilin/gitwatch)](LICENSE)
+[![stars](https://img.shields.io/github/stars/JiGuilin/gitwatch)](https://github.com/JiGuilin/gitwatch/stargazers)
+[![issues](https://img.shields.io/github/issues/JiGuilin/gitwatch)](https://github.com/JiGuilin/gitwatch/issues)
 ![platform](https://img.shields.io/badge/platform-Windows-0078d4)
 ![rust](https://img.shields.io/badge/rust-1.80%2B-orange)
-![license](https://img.shields.io/badge/license-MIT-green)
 
 ## 功能
 
@@ -30,7 +34,7 @@
 
 需要 Rust 1.80+（MSVC 工具链）、git。
 
-    git clone https://github.com/<your-name>/gitwatch.git
+    git clone https://github.com/JiGuilin/gitwatch.git
     cd gitwatch
     cargo build --release
     .	argeteleasegitwatch.exe
