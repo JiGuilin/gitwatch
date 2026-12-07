@@ -105,46 +105,123 @@ fn check_one(settings: &Settings, p: &Project) -> CheckResult {
     }
 }
 
+fn parallel_of(settings: &Settings) -> usize {
+    let n = settings.check_parallelism as usize;
+    let n = if n == 0 {
+        std::thread::available_parallelism()
+            .map(|v| v.get())
+            .unwrap_or(4)
+    } else {
+        n
+    };
+    n.clamp(1, 8)
+}
+
 pub fn check_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
     let (settings, projects) = {
         let s = store.lock().unwrap();
         (s.settings.clone(), s.projects.clone())
     };
+    let targets: Vec<Project> = projects.into_iter().filter(|p| p.enabled).collect();
+    let total = targets.len();
+    let workers = parallel_of(&settings).min(total.max(1));
     {
         let mut s = store.lock().unwrap();
         s.busy = true;
         s.log(
             LogLevel::Info,
             "检查",
-            format!(
-                "开始检查 {} 个项目",
-                projects.iter().filter(|p| p.enabled).count()
-            ),
+            format!("开始检查 {total} 个项目（并发 {workers}）"),
         );
     }
     ctx.request_repaint();
 
-    let mut changed: Vec<(String, i64)> = Vec::new();
-    let mut errors: Vec<String> = Vec::new();
-
-    for p in projects.iter().filter(|p| p.enabled) {
-        mark_checking(store, p.id, true);
-        ctx.request_repaint();
-        let res = check_one(&settings, p);
-        match res.state {
-            CheckState::Behind => changed.push((p.name.clone(), res.behind.max(1))),
-            CheckState::Diverged => changed.push((p.name.clone(), res.behind.max(1))),
-            CheckState::Error => errors.push(p.name.clone()),
-            _ => {}
+    // 并发检查：多个线程共享一个取号器
+    let next = std::sync::Mutex::new(0usize);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let item = {
+                    let mut i = next.lock().unwrap();
+                    if *i >= targets.len() {
+                        None
+                    } else {
+                        let p = targets[*i].clone();
+                        *i += 1;
+                        Some(p)
+                    }
+                };
+                let Some(p) = item else { break };
+                mark_checking(store, p.id, true);
+                ctx.request_repaint();
+                let res = check_one(&settings, &p);
+                apply_result(store, p.id, &res, &settings);
+                mark_checking(store, p.id, false);
+                ctx.request_repaint();
+            });
         }
-        apply_result(store, p.id, &res, &settings);
-        ctx.request_repaint();
-    }
+    });
 
+    // 汇总 + 通知去重：远程 HEAD（或错误文本）没变过就不再弹
     let mut s = store.lock().unwrap();
     s.busy = false;
     s.last_check_at = Some(Instant::now());
-    let total = projects.iter().filter(|p| p.enabled).count();
+    let snap: Vec<(u64, String, CheckState, i64, String, String, String, String)> = s
+        .projects
+        .iter()
+        .filter(|p| p.enabled)
+        .map(|p| {
+            (
+                p.id,
+                p.name.clone(),
+                p.state,
+                p.behind,
+                p.remote_head.clone(),
+                p.last_error.clone(),
+                p.notified_remote_head.clone(),
+                p.notified_error.clone(),
+            )
+        })
+        .collect();
+
+    let mut changed: Vec<(String, i64)> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut notify: Vec<(String, i64)> = Vec::new();
+    let mut marks: Vec<(u64, String, String)> = Vec::new();
+    for (id, name, state, behind, remote_head, last_error, notified_head, notified_error) in snap {
+        match state {
+            CheckState::Behind | CheckState::Diverged => {
+                let b = behind.max(1);
+                changed.push((name.clone(), b));
+                if notified_head != remote_head {
+                    notify.push((name.clone(), b));
+                    marks.push((id, remote_head.clone(), String::new()));
+                }
+            }
+            CheckState::Error => {
+                errors.push(name.clone());
+                if notified_error != last_error {
+                    notify.push((name.clone(), 0));
+                    marks.push((id, String::new(), last_error.clone()));
+                }
+            }
+            _ => {
+                if !notified_head.is_empty() || !notified_error.is_empty() {
+                    marks.push((id, String::new(), String::new()));
+                }
+            }
+        }
+    }
+    let deduped = notify.len();
+    for (id, head, err) in marks {
+        if let Some(p) = s.projects.iter_mut().find(|p| p.id == id) {
+            if !head.is_empty() || p.notified_remote_head != head {
+                p.notified_remote_head = head;
+            }
+            p.notified_error = err;
+        }
+    }
+
     if changed.is_empty() && errors.is_empty() {
         s.log(LogLevel::Ok, "检查", format!("全部 {total} 个项目均无更新"));
     } else {
@@ -152,39 +229,41 @@ pub fn check_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
             LogLevel::Info,
             "检查",
             format!(
-                "检查完成：{} 个有更新，{} 个失败，共 {total} 个",
+                "检查完成：{} 个有更新，{} 个失败，共 {total} 个（其中 {} 个需要提醒）",
                 changed.len(),
-                errors.len()
+                errors.len(),
+                deduped
             ),
         );
     }
-    if settings.toast_enabled && (!changed.is_empty() || !errors.is_empty()) {
+
+    if settings.toast_enabled && !notify.is_empty() {
         let mut lines: Vec<String> = Vec::new();
-        for (name, behind) in changed.iter().take(settings.toast_max_items) {
+        for (name, behind) in notify.iter().take(settings.toast_max_items) {
             if *behind > 1 {
-                lines.push(format!("{} · 落后 {} 个提交", name, behind));
+                lines.push(format!("{name} · 落后 {behind} 个提交"));
+            } else if *behind == 1 {
+                lines.push(format!("{name} · 有新提交"));
             } else {
-                lines.push(format!("{} · 有新提交", name));
+                lines.push(format!("{name} · 检查失败"));
             }
         }
-        if changed.len() > settings.toast_max_items {
+        if notify.len() > settings.toast_max_items {
             lines.push(format!(
                 "… 另外 {} 个",
-                changed.len() - settings.toast_max_items
+                notify.len() - settings.toast_max_items
             ));
         }
-        for e in errors.iter().take(3) {
-            lines.push(format!("{} · 检查失败", e));
-        }
-        let title = if changed.is_empty() {
-            format!("{} 个项目检查失败", errors.len())
-        } else {
+        let has_error = notify.iter().any(|(_, b)| *b == 0);
+        let title = if !changed.is_empty() {
             format!("{} 个项目有更新", changed.len())
+        } else {
+            format!("{} 个项目检查失败", errors.len())
         };
         s.pending_toast = Some(PendingToast {
             title,
             lines,
-            has_error: !errors.is_empty(),
+            has_error,
         });
     }
     drop(s);

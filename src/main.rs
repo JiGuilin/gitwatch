@@ -36,6 +36,19 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // 单实例：占住本地端口；已有实例则通知它把窗口唤到前台后退出
+    let instance = match std::net::TcpListener::bind(("127.0.0.1", 47913)) {
+        Ok(l) => Some(l),
+        Err(_) => {
+            use std::io::Write;
+            if let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", 47913)) {
+                let _ = s.write_all(b"show\n");
+            }
+            println!("GitWatch 已在运行，已唤出已有窗口");
+            return Ok(());
+        }
+    };
+
     let background = has("--background") || has("-b");
     let cfg = config::load();
     let options = eframe::NativeOptions {
@@ -48,7 +61,7 @@ fn main() -> anyhow::Result<()> {
     let r = eframe::run_native(
         "GitWatch",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, cfg, background)))),
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, cfg, background, instance)))),
     );
     r.map_err(|e| anyhow::anyhow!("界面启动失败: {e}"))
 }

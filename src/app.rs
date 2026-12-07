@@ -34,6 +34,8 @@ pub struct App {
     git_ver: String,
     inited: bool,
     quitting: bool,
+    show_request: Arc<std::sync::atomic::AtomicBool>,
+    _instance: Option<std::net::TcpListener>,
 }
 
 fn install_fonts(ctx: &egui::Context, override_path: &str) {
@@ -156,7 +158,12 @@ fn norm_path(p: &str) -> String {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, cfg: config::Config, background: bool) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        cfg: config::Config,
+        background: bool,
+        mut instance: Option<std::net::TcpListener>,
+    ) -> Self {
         install_fonts(&cc.egui_ctx, &cfg.settings.font_path);
         let draft = cfg.settings.clone();
         let shared: worker::Store = Arc::new(Mutex::new(Shared {
@@ -184,6 +191,22 @@ impl App {
 
         let tray = crate::tray::Tray::new();
         let registry_autostart = crate::autostart::registry_state();
+
+        // 单实例：第二个进程通过本地端口通知本进程把窗口唤到前台
+        let show_request = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let Some(listener) = instance.take() {
+            let flag = show_request.clone();
+            let ctx2 = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    use std::io::Read;
+                    let mut buf = [0u8; 32];
+                    let _ = stream.read(&mut buf);
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    ctx2.request_repaint();
+                }
+            });
+        }
         let git_ver = git::git_version();
         let mut app = Self {
             shared,
@@ -205,6 +228,8 @@ impl App {
             git_ver,
             inited: false,
             quitting: false,
+            show_request: show_request.clone(),
+            _instance: instance,
         };
         app.draft.autostart = registry_autostart;
         {
@@ -429,6 +454,13 @@ impl App {
     }
 
     fn pump(&mut self, ctx: &egui::Context) {
+        if self
+            .show_request
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.show_main(ctx);
+        }
+
         if !self.inited {
             self.inited = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
@@ -936,6 +968,22 @@ impl App {
                                     if ui.button("手动").clicked() {
                                         self.draft.interval_minutes = 0;
                                     }
+                                });
+                                ui.end_row();
+                                ui.label("并发数");
+                                ui.horizontal(|ui| {
+                                    let mut par = self.draft.check_parallelism as i32;
+                                    if ui
+                                        .add(egui::Slider::new(&mut par, 0..=8).suffix(" 个"))
+                                        .changed()
+                                    {
+                                        self.draft.check_parallelism = par.max(0) as u32;
+                                    }
+                                    ui.label(
+                                        egui::RichText::new("0 = 按 CPU 自动")
+                                            .size(11.0)
+                                            .color(egui::Color32::from_gray(130)),
+                                    );
                                 });
                                 ui.end_row();
                                 ui.label("启动时检查");

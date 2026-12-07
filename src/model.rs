@@ -160,6 +160,8 @@ pub struct Settings {
     pub repos_dir: String,
     pub auto_clone_on_add: bool,
     pub scan_depth: u32,
+    /// 并发检查仓库数，0 = 自动
+    pub check_parallelism: u32,
 }
 
 impl Default for Settings {
@@ -187,6 +189,7 @@ impl Default for Settings {
             repos_dir: String::new(),
             auto_clone_on_add: false,
             scan_depth: 3,
+            check_parallelism: 4,
         }
     }
 }
@@ -210,6 +213,12 @@ pub struct Project {
     /// 仅运行时使用：正在检查/更新/克隆
     #[serde(skip)]
     pub checking: bool,
+    /// 上次已通知过的远程 HEAD（用于通知去重）
+    #[serde(default)]
+    pub notified_remote_head: String,
+    /// 上次已通知过的错误文本（用于通知去重）
+    #[serde(default)]
+    pub notified_error: String,
 }
 
 impl Default for Project {
@@ -229,6 +238,8 @@ impl Default for Project {
             last_check: String::new(),
             last_error: String::new(),
             checking: false,
+            notified_remote_head: String::new(),
+            notified_error: String::new(),
         }
     }
 }
