@@ -234,7 +234,11 @@ pub fn update_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
             s.log(
                 LogLevel::Error,
                 &p.name,
-                format!("更新失败(退出码 {:?}): {}", out.code, git::first_line(&text)),
+                format!(
+                    "更新失败(退出码 {:?}): {}",
+                    out.code,
+                    git::first_line(&text)
+                ),
             );
             if !text.trim().is_empty() {
                 s.log(LogLevel::Info, &p.name, text);
