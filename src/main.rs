@@ -81,7 +81,11 @@ fn main() -> anyhow::Result<()> {
         .with_icon(icon::icon_data())
         .with_inner_size([1120.0, 740.0])
         .with_min_inner_size([880.0, 560.0])
-        .with_title("GitWatch · 仓库更新监视");
+        .with_title(format!(
+            "GitWatch {} · 仓库更新监视 · {}",
+            env!("CARGO_PKG_VERSION"),
+            chrono::Local::now().format("%Y-%m-%d")
+        ));
     if cfg.settings.win_w >= 880.0 && cfg.settings.win_h >= 560.0 {
         vb = vb.with_inner_size([cfg.settings.win_w, cfg.settings.win_h]);
     }
