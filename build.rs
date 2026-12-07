@@ -2,7 +2,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn find_rc() -> Option<PathBuf> {
-    // 常见 Windows SDK 路径，取版本号最大的一个
     let base = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
     let mut best: Option<(u64, PathBuf)> = None;
     for entry in std::fs::read_dir(base).ok()?.flatten() {
@@ -31,62 +30,73 @@ fn main() {
         return;
     }
     let Some(rc) = find_rc() else {
-        println!("cargo:warning=未找到 rc.exe，跳过图标资源嵌入");
+        println!("cargo:warning=未找到 rc.exe，跳过 exe 图标嵌入");
         return;
     };
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let ico = std::fs::canonicalize("assets/icon.ico").expect("assets/icon.ico 缺失");
+
+    // 把 ico 拷进 OUT_DIR，rc 用短文件名工作，避免 \\?\ 前缀与中文路径
+    let ico_src = Path::new("assets/icon.ico");
+    let ico_dst = out.join("app.ico");
+    if std::fs::copy(ico_src, &ico_dst).is_err() {
+        println!("cargo:warning=复制 icon.ico 失败，跳过 exe 图标嵌入");
+        return;
+    }
+
     let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".into());
-    let parts: Vec<u64> = version
-        .split('.')
-        .map(|s| s.parse::<u64>().unwrap_or(0))
-        .collect();
+    let parts: Vec<u64> = version.split('.').map(|s| s.parse().unwrap_or(0)).collect();
     let a = parts.first().copied().unwrap_or(0);
     let b = parts.get(1).copied().unwrap_or(0);
     let c = parts.get(2).copied().unwrap_or(0);
 
     let rc_src = format!(
-        r#"1 ICON "{ico}"
-1 VERSIONINFO
-FILEVERSION {a},{b},{c},0
-PRODUCTVERSION {a},{b},{c},0
-FILEOS 0x40004L
-FILETYPE 0x1L
-BEGIN
-  BLOCK "StringFileInfo"
-  BEGIN
-    BLOCK "080404b0"
-    BEGIN
-      VALUE "CompanyName", "JiGuilin"
-      VALUE "FileDescription", "GitWatch - git 仓库更新监视"
-      VALUE "FileVersion", "{version}"
-      VALUE "InternalName", "gitwatch"
-      VALUE "OriginalFilename", "gitwatch.exe"
-      VALUE "ProductName", "GitWatch"
-      VALUE "ProductVersion", "{version}"
-    END
-  END
-  BLOCK "VarFileInfo"
-  BEGIN
-    VALUE "Translation", 0x804, 1200
-  END
-END
-"#,
-        ico = ico.display(),
+        "1 ICON \"app.ico\"\n\
+1 VERSIONINFO\n\
+FILEVERSION {a},{b},{c},0\n\
+PRODUCTVERSION {a},{b},{c},0\n\
+FILEOS 0x40004L\n\
+FILETYPE 0x1L\n\
+BEGIN\n\
+  BLOCK \"StringFileInfo\"\n\
+  BEGIN\n\
+    BLOCK \"080404b0\"\n\
+    BEGIN\n\
+      VALUE \"CompanyName\", \"JiGuilin\"\n\
+      VALUE \"FileDescription\", \"GitWatch - git repo update watcher\"\n\
+      VALUE \"FileVersion\", \"{version}\"\n\
+      VALUE \"InternalName\", \"gitwatch\"\n\
+      VALUE \"OriginalFilename\", \"gitwatch.exe\"\n\
+      VALUE \"ProductName\", \"GitWatch\"\n\
+      VALUE \"ProductVersion\", \"{version}\"\n\
+    END\n\
+  END\n\
+  BLOCK \"VarFileInfo\"\n\
+  BEGIN\n\
+    VALUE \"Translation\", 0x804, 1200\n\
+  END\n\
+END\n"
     );
-    let rc_path = out.join("gitwatch.rc");
-    std::fs::write(&rc_path, rc_src).expect("写 rc 文件失败");
-    let res_path = out.join("gitwatch.res");
-    let status = Command::new(&rc)
+    std::fs::write(out.join("app.rc"), rc_src).expect("写 rc 文件失败");
+
+    let res = out.join("app.res");
+    let output = Command::new(&rc)
+        .current_dir(&out)
         .arg("/nologo")
-        .arg("/c65001")
-        .arg(format!("/fo{}", res_path.display()))
-        .arg(&rc_path)
-        .status()
-        .expect("调用 rc.exe 失败");
-    if !status.success() {
-        println!("cargo:warning=rc.exe 编译资源失败，跳过图标");
-        return;
+        .arg("/fo")
+        .arg("app.res")
+        .arg("app.rc")
+        .output();
+    match output {
+        Ok(o) if o.status.success() => {
+            println!("cargo:rustc-link-arg-bins={}", res.display());
+        }
+        Ok(o) => {
+            println!(
+                "cargo:warning=rc.exe 失败: {}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+        }
+        Err(e) => println!("cargo:warning=无法执行 rc.exe: {e}"),
     }
-    println!("cargo:rustc-link-arg-bins={}", res_path.display());
 }
