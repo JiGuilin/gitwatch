@@ -2524,12 +2524,21 @@ impl App {
                                                     .size(11.0)
                                                     .color(egui::Color32::from_gray(120)),
                                             );
-                                        } else if ui
-                                            .small_button("下载")
-                                            .on_hover_text(r.url.clone())
-                                            .clicked()
-                                        {
-                                            let _ = open::that(&r.url);
+                                        } else {
+                                            if ui
+                                                .small_button("下载")
+                                                .on_hover_text(r.url.clone())
+                                                .clicked()
+                                            {
+                                                let _ = open::that(&r.url);
+                                            }
+                                            if ui
+                                                .small_button("复制")
+                                                .on_hover_text("复制下载链接")
+                                                .clicked()
+                                            {
+                                                ui.ctx().copy_text(r.url.clone());
+                                            }
                                         }
                                     },
                                 );
@@ -2553,6 +2562,13 @@ impl App {
                                             }
                                             if ui.small_button("下载").clicked() {
                                                 let _ = open::that(&a.url);
+                                            }
+                                            if ui
+                                                .small_button("复制")
+                                                .on_hover_text("复制这个附件的下载链接")
+                                                .clicked()
+                                            {
+                                                ui.ctx().copy_text(a.url.clone());
                                             }
                                         });
                                     }
@@ -2638,6 +2654,13 @@ impl App {
                                             .clicked()
                                         {
                                             let _ = open::that(&r.url);
+                                        }
+                                        if ui
+                                            .small_button("复制")
+                                            .on_hover_text("复制下载链接")
+                                            .clicked()
+                                        {
+                                            ui.ctx().copy_text(r.url.clone());
                                         }
                                     },
                                 );
