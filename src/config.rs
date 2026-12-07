@@ -85,7 +85,30 @@ pub fn load() -> Config {
 }
 
 pub fn save(cfg: &Config) -> anyhow::Result<()> {
-    let path = config_path();
+    write_to(&config_path(), cfg)
+}
+
+/// 导出到任意路径（备份 / 换机器）
+pub fn export_to(path: &std::path::Path, cfg: &Config) -> anyhow::Result<()> {
+    write_to(path, cfg)
+}
+
+/// 从导出的文件读回来
+pub fn read_from(path: &std::path::Path) -> anyhow::Result<Config> {
+    let txt = fs::read_to_string(path)?;
+    let f: FileShape = serde_json::from_str(&txt)?;
+    let mut next_id = f.next_id;
+    if next_id == 0 {
+        next_id = f.projects.iter().map(|p| p.id).max().unwrap_or(0) + 1;
+    }
+    Ok(Config {
+        settings: f.settings,
+        projects: f.projects,
+        next_id,
+    })
+}
+
+fn write_to(path: &std::path::Path, cfg: &Config) -> anyhow::Result<()> {
     let shape = FileShape {
         settings: cfg.settings.clone(),
         projects: cfg.projects.clone(),
@@ -94,6 +117,6 @@ pub fn save(cfg: &Config) -> anyhow::Result<()> {
     let txt = serde_json::to_string_pretty(&shape)?;
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, txt)?;
-    fs::rename(&tmp, &path)?;
+    fs::rename(&tmp, path)?;
     Ok(())
 }

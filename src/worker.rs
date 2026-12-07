@@ -33,6 +33,7 @@ fn err_result(p: &Project, note: &str) -> CheckResult {
         note: note.to_string(),
         remote_time: String::new(),
         log_lines: Vec::new(),
+        dirty: 0,
     }
 }
 
@@ -88,6 +89,7 @@ fn apply_result(store: &Store, pid: u64, res: &CheckResult) {
         }
         p.last_check = now;
         p.checking = false;
+        p.dirty = res.dirty;
         // 检查失败时 remote_time 是空的，别把上次的时间清掉（按更新时间排序会乱）
         if !res.remote_time.is_empty() {
             p.remote_time = res.remote_time.clone();
@@ -186,6 +188,42 @@ pub fn check_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
             });
         }
     });
+
+    // 只有部分项目失败时（多半是网络抖动）各重试一次；整体失败就不重试，省得等双倍超时
+    let failed: Vec<Project> = {
+        let s = store.lock().unwrap();
+        targets
+            .iter()
+            .filter(|p| {
+                s.projects
+                    .iter()
+                    .find(|x| x.id == p.id)
+                    .map(|x| x.state == CheckState::Error)
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect()
+    };
+    if !failed.is_empty() && failed.len() < targets.len() {
+        {
+            let mut s = store.lock().unwrap();
+            s.log(
+                LogLevel::Info,
+                "检查",
+                format!("{} 个项目检查失败，3 秒后各重试一次", failed.len()),
+            );
+        }
+        ctx.request_repaint();
+        std::thread::sleep(Duration::from_secs(3));
+        for p in failed {
+            mark_checking(store, p.id, true);
+            ctx.request_repaint();
+            let res = check_one(&settings, &p);
+            apply_result(store, p.id, &res);
+            mark_checking(store, p.id, false);
+            ctx.request_repaint();
+        }
+    }
 
     // 汇总 + 通知去重：远程 HEAD（或错误文本）没变过就不再弹
     let mut s = store.lock().unwrap();

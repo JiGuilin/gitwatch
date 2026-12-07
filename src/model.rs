@@ -261,6 +261,9 @@ pub struct Project {
     /// 仅运行时使用：上次 Star 读取失败的时间，用于 5 分钟短冷却
     #[serde(skip)]
     pub stars_failed_at: String,
+    /// 仅运行时使用：未提交改动的文件数（0 = 没有或没查）
+    #[serde(skip)]
+    pub dirty: usize,
 }
 
 impl Default for Project {
@@ -291,6 +294,7 @@ impl Default for Project {
             pinned: false,
             local_ok: false,
             stars_failed_at: String::new(),
+            dirty: 0,
         }
     }
 }
@@ -376,9 +380,56 @@ impl Shared {
     }
 }
 
+/// 导入配置时按名字合并：已存在的跳过，新项目补在后面并分配新 id
+pub fn merge_imported(existing: &mut Vec<Project>, incoming: Vec<Project>) -> (usize, usize) {
+    let mut added = 0;
+    let mut skipped = 0;
+    let mut next = existing.iter().map(|p| p.id).max().unwrap_or(0) + 1;
+    for mut p in incoming {
+        if existing
+            .iter()
+            .any(|x| !x.name.is_empty() && x.name == p.name)
+        {
+            skipped += 1;
+            continue;
+        }
+        p.id = next;
+        next += 1;
+        existing.push(p);
+        added += 1;
+    }
+    (added, skipped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_imported_skips_known_names_and_fixes_ids() {
+        let mut existing = vec![Project {
+            id: 3,
+            name: "a".into(),
+            ..Default::default()
+        }];
+        let incoming = vec![
+            Project {
+                id: 1,
+                name: "a".into(),
+                ..Default::default()
+            },
+            Project {
+                id: 2,
+                name: "b".into(),
+                ..Default::default()
+            },
+        ];
+        let (added, skipped) = merge_imported(&mut existing, incoming);
+        assert_eq!((added, skipped), (1, 1));
+        assert_eq!(existing.len(), 2);
+        assert_eq!(existing[1].name, "b");
+        assert_eq!(existing[1].id, 4);
+    }
 
     #[test]
     fn short_sha_truncates_only_long_input() {

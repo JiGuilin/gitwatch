@@ -53,6 +53,7 @@ fn new_result(project: &Project) -> CheckResult {
         note: String::new(),
         remote_time: String::new(),
         log_lines: Vec::new(),
+        dirty: 0,
     }
 }
 

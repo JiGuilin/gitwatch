@@ -221,6 +221,8 @@ pub struct CheckResult {
     pub note: String,
     pub remote_time: String,
     pub log_lines: Vec<String>,
+    /// 未提交改动的文件数（只在落后 / 领先时才去查，避免每个仓库都跑一遍 status）
+    pub dirty: usize,
 }
 
 /// 读取最近提交；range 形如 "HEAD..origin/main"，为空则取当前分支最新几条
@@ -323,6 +325,7 @@ pub fn check_local(project: &Project, s: &Settings) -> CheckResult {
         note: String::new(),
         remote_time: String::new(),
         log_lines: Vec::new(),
+        dirty: 0,
     };
     if !path.join(".git").exists() {
         res.state = CheckState::Error;
@@ -416,6 +419,9 @@ pub fn check_local(project: &Project, s: &Settings) -> CheckResult {
         (false, true) => CheckState::Ahead,
         (true, true) => CheckState::Diverged,
     };
+    if b > 0 || a > 0 {
+        res.dirty = dirty_files(&path, s).len();
+    }
     res.note = match res.state {
         CheckState::Behind => format!("落后 {b} 个提交"),
         CheckState::Diverged => format!("落后 {b} / 领先 {a} 个提交"),
@@ -437,6 +443,7 @@ pub fn check_remote(project: &Project, s: &Settings) -> CheckResult {
         note: String::new(),
         remote_time: String::new(),
         log_lines: Vec::new(),
+        dirty: 0,
     };
     if res.url.trim().is_empty() {
         res.note = "缺少仓库地址".into();

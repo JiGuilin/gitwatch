@@ -4,12 +4,14 @@ mod imp {
     use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
     pub const ID_SHOW: &str = "show";
+    pub const ID_JUMP: &str = "jump";
     pub const ID_CHECK: &str = "check";
     pub const ID_QUIT: &str = "quit";
 
     #[derive(Clone, Copy, Debug)]
     pub enum Action {
         Show,
+        JumpToDirty,
         CheckNow,
         Quit,
     }
@@ -52,10 +54,12 @@ mod imp {
         pub fn new() -> Option<Tray> {
             let menu = Menu::new();
             let show = MenuItem::with_id(ID_SHOW, "显示主界面", true, None);
+            let jump = MenuItem::with_id(ID_JUMP, "显示有更新的项目", true, None);
             let check = MenuItem::with_id(ID_CHECK, "立即检查", true, None);
             let quit = MenuItem::with_id(ID_QUIT, "退出 GitWatch", true, None);
             let sep = PredefinedMenuItem::separator();
             let _ = menu.append(&show);
+            let _ = menu.append(&jump);
             let _ = menu.append(&check);
             let _ = menu.append(&sep);
             let _ = menu.append(&quit);
@@ -74,6 +78,7 @@ mod imp {
         while let Ok(ev) = MenuEvent::receiver().try_recv() {
             match ev.id.0.as_str() {
                 ID_SHOW => out.push(Action::Show),
+                ID_JUMP => out.push(Action::JumpToDirty),
                 ID_CHECK => out.push(Action::CheckNow),
                 ID_QUIT => out.push(Action::Quit),
                 _ => {}
@@ -88,6 +93,7 @@ mod imp {
     #[derive(Clone, Copy, Debug)]
     pub enum Action {
         Show,
+        JumpToDirty,
         CheckNow,
         Quit,
     }

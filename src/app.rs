@@ -32,6 +32,10 @@ pub struct App {
     confirm_reset: Option<u64>,
     reset_ack: bool,
     log_level: u8,
+    state_filter: u8,
+    multi: Vec<u64>,
+    confirm_batch_delete: bool,
+    batch_delete_ack: bool,
     add_input: String,
     add_name: String,
     add_branch: String,
@@ -138,27 +142,74 @@ pub fn collect_repos(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
     }
 }
 
+#[cfg(windows)]
 fn pick_folder() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = '选择要扫描的目录'; $d.ShowNewFolderButton = $false; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }";
-        let out = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-STA", "-Command", script])
-            .creation_flags(0x0800_0000)
-            .output()
-            .ok()?;
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        return if s.is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(s))
-        };
-    }
-    #[cfg(not(windows))]
-    {
+    use std::os::windows::process::CommandExt;
+    let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = '选择要扫描的目录'; $d.ShowNewFolderButton = $false; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }";
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", script])
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
         None
+    } else {
+        Some(PathBuf::from(s))
     }
+}
+
+#[cfg(not(windows))]
+fn pick_folder() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(windows)]
+fn pick_file(title: &str) -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    let script = format!(
+        "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = '{title}'; $d.Filter = 'JSON (*.json)|*.json|所有文件 (*.*)|*.*'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.FileName }}"
+    );
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", &script])
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(s))
+    }
+}
+
+#[cfg(not(windows))]
+fn pick_file(_title: &str) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(windows)]
+fn pick_save_path(title: &str, default_name: &str) -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    let script = format!(
+        "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.SaveFileDialog; $d.Title = '{title}'; $d.Filter = 'JSON (*.json)|*.json'; $d.FileName = '{default_name}'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.FileName }}"
+    );
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", &script])
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(s))
+    }
+}
+
+#[cfg(not(windows))]
+fn pick_save_path(_title: &str, _default_name: &str) -> Option<PathBuf> {
+    None
 }
 
 fn norm_path(p: &str) -> String {
@@ -251,6 +302,10 @@ impl App {
             confirm_reset: None,
             reset_ack: false,
             log_level: 0,
+            state_filter: 0,
+            multi: Vec::new(),
+            confirm_batch_delete: false,
+            batch_delete_ack: false,
             add_input: String::new(),
             add_name: String::new(),
             add_branch: String::new(),
@@ -498,6 +553,129 @@ impl App {
         let _ = self.tx.send(Cmd::Reschedule);
     }
 
+    /// 列表可见性：关键字 + 类型 + 状态。点击时的范围选择也走这套规则
+    fn project_visible(&self, p: &Project, f: &str) -> bool {
+        if !f.is_empty()
+            && !p.name.to_lowercase().contains(f)
+            && !p.path.to_lowercase().contains(f)
+            && !p.url.to_lowercase().contains(f)
+        {
+            return false;
+        }
+        let is_local = p.local_ok;
+        if (self.kind_filter == 1 && !is_local) || (self.kind_filter == 2 && is_local) {
+            return false;
+        }
+        state_matches(p.state, self.state_filter)
+    }
+
+    fn batch_delete_window(&mut self, ctx: &egui::Context) {
+        if !self.confirm_batch_delete {
+            return;
+        }
+        let targets: Vec<(u64, String, String)> = {
+            let s = self.shared.lock().unwrap();
+            s.projects
+                .iter()
+                .filter(|p| self.multi.contains(&p.id) && p.local_ok)
+                .map(|p| (p.id, p.name.clone(), p.path.clone()))
+                .collect()
+        };
+        let mut open = true;
+        let mut cancel = false;
+        let mut confirm = false;
+        egui::Window::new("批量删除本地文件夹")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(520.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "会永久删除这 {} 个本地工作副本，不进回收站。",
+                        targets.len()
+                    ))
+                    .strong(),
+                );
+                ui.add_space(4.0);
+                for (_, name, path) in targets.iter().take(8) {
+                    ui.label(
+                        egui::RichText::new(format!("· {name}    {path}"))
+                            .size(11.0)
+                            .color(egui::Color32::from_gray(170)),
+                    );
+                }
+                if targets.len() > 8 {
+                    ui.label(
+                        egui::RichText::new(format!("… 另外 {} 个", targets.len() - 8)).size(11.0),
+                    );
+                }
+                ui.add_space(6.0);
+                if targets.is_empty() {
+                    settings_hint(ui, "选中的项目里没有本地工作副本，没什么可删的");
+                }
+                ui.checkbox(&mut self.batch_delete_ack, "我确认删除上面这些本地文件夹");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            self.batch_delete_ack && !targets.is_empty(),
+                            egui::Button::new(
+                                egui::RichText::new("删除")
+                                    .color(egui::Color32::from_rgb(232, 96, 96)),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if confirm {
+            for (id, _, _) in targets.iter() {
+                let _ = self.tx.send(Cmd::DeleteLocal(*id));
+            }
+            self.log(
+                LogLevel::Info,
+                "批量",
+                format!("开始删除 {} 个本地文件夹", targets.len()),
+            );
+            self.multi.clear();
+            self.confirm_batch_delete = false;
+            self.batch_delete_ack = false;
+        } else if cancel || !open {
+            self.confirm_batch_delete = false;
+            self.batch_delete_ack = false;
+        }
+    }
+
+    /// 托盘「显示有更新的项目」：打开主窗口并选中第一个落后的项目
+    fn jump_to_dirty(&mut self, ctx: &egui::Context) {
+        let target = {
+            let s = self.shared.lock().unwrap();
+            s.projects
+                .iter()
+                .find(|p| p.enabled && matches!(p.state, CheckState::Behind | CheckState::Diverged))
+                .map(|p| (p.id, p.name.clone(), p.behind))
+        };
+        match target {
+            Some((id, name, behind)) => {
+                self.selected = Some(id);
+                self.log(
+                    LogLevel::Info,
+                    "托盘",
+                    format!("跳到有更新的项目：{name}（落后 {behind} 个提交）"),
+                );
+            }
+            None => self.log(LogLevel::Info, "托盘", "当前没有落后的项目"),
+        }
+        self.show_main(ctx);
+    }
+
     fn show_main(&self, ctx: &egui::Context) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -578,6 +756,7 @@ impl App {
         for action in crate::tray::poll() {
             match action {
                 crate::tray::Action::Show => self.show_main(ctx),
+                crate::tray::Action::JumpToDirty => self.jump_to_dirty(ctx),
                 crate::tray::Action::CheckNow => {
                     let _ = self.tx.send(Cmd::CheckAll);
                 }
@@ -780,6 +959,15 @@ impl eframe::App for App {
                 });
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("state_filter")
+                        .selected_text(state_filter_label(self.state_filter))
+                        .width(76.0)
+                        .show_ui(ui, |ui| {
+                            for (v, label) in [(0u8, "全部状态"), (1, "有更新"), (2, "检查失败")]
+                            {
+                                ui.selectable_value(&mut self.state_filter, v, label);
+                            }
+                        });
                     if self.filter.is_empty() {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.filter)
@@ -801,6 +989,33 @@ impl eframe::App for App {
                         });
                     }
                 });
+                if !self.multi.is_empty() {
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("已选 {}", self.multi.len()))
+                                .size(11.0)
+                                .color(egui::Color32::from_gray(150)),
+                        );
+                        if ui.small_button("检查").clicked() {
+                            for id in self.multi.clone() {
+                                let _ = self.tx.send(Cmd::CheckOne(id));
+                            }
+                        }
+                        if ui.small_button("更新").clicked() {
+                            for id in self.multi.clone() {
+                                let _ = self.tx.send(Cmd::Update(id));
+                            }
+                        }
+                        if ui.small_button("删除本地").clicked() {
+                            self.confirm_batch_delete = true;
+                            self.batch_delete_ack = false;
+                        }
+                        if ui.small_button("清除").clicked() {
+                            self.multi.clear();
+                        }
+                    });
+                }
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -809,21 +1024,13 @@ impl eframe::App for App {
                         let f = self.filter.trim().to_lowercase();
                         let mut shown = 0usize;
                         for p in projects.iter() {
-                            if !f.is_empty()
-                                && !p.name.to_lowercase().contains(&f)
-                                && !p.path.to_lowercase().contains(&f)
-                                && !p.url.to_lowercase().contains(&f)
-                            {
+                            if !self.project_visible(p, &f) {
                                 continue;
                             }
                             let is_local = p.local_ok;
-                            if (self.kind_filter == 1 && !is_local)
-                                || (self.kind_filter == 2 && is_local)
-                            {
-                                continue;
-                            }
                             shown += 1;
                             let sel = self.selected == Some(p.id);
+                            let multi_on = self.multi.contains(&p.id);
                             // 整行可点：先占一整行矩形，点行内任何位置都算选中
                             let row_h = ui.spacing().interact_size.y.max(22.0);
                             let (row_rect, row_resp) = ui.allocate_exact_size(
@@ -831,8 +1038,8 @@ impl eframe::App for App {
                                 egui::Sense::click(),
                             );
                             let row_resp = row_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                            if sel || row_resp.hovered() {
-                                let bg = if sel {
+                            if sel || multi_on || row_resp.hovered() {
+                                let bg = if sel || multi_on {
                                     ui.visuals().selection.bg_fill
                                 } else {
                                     ui.visuals().widgets.hovered.weak_bg_fill
@@ -847,13 +1054,51 @@ impl eframe::App for App {
                             if !p.last_error.is_empty() {
                                 tip = format!("{tip}\n\n最近错误：{}", p.last_error);
                             }
+                            if p.dirty > 0 {
+                                tip = format!("{tip}\n\n有 {} 处未提交改动，更新会被跳过", p.dirty);
+                            }
                             let row_resp = if tip.is_empty() {
                                 row_resp
                             } else {
                                 row_resp.on_hover_text(tip)
                             };
                             if row_resp.clicked() {
-                                self.selected = Some(p.id);
+                                let (mod_multi, shift) = ui.input(|i| {
+                                    (i.modifiers.command || i.modifiers.ctrl, i.modifiers.shift)
+                                });
+                                if mod_multi || shift {
+                                    if shift {
+                                        // 范围选择只按当前可见顺序算
+                                        let ids: Vec<u64> = projects
+                                            .iter()
+                                            .filter(|x| self.project_visible(x, &f))
+                                            .map(|x| x.id)
+                                            .collect();
+                                        let from = self
+                                            .last_selected
+                                            .and_then(|l| ids.iter().position(|&x| x == l));
+                                        let to = ids.iter().position(|&x| x == p.id);
+                                        if let (Some(a0), Some(b0)) = (from, to) {
+                                            let (lo, hi) =
+                                                if a0 <= b0 { (a0, b0) } else { (b0, a0) };
+                                            for id in &ids[lo..=hi] {
+                                                if !self.multi.contains(id) {
+                                                    self.multi.push(*id);
+                                                }
+                                            }
+                                        }
+                                    } else if let Some(pos) =
+                                        self.multi.iter().position(|&x| x == p.id)
+                                    {
+                                        self.multi.remove(pos);
+                                    } else {
+                                        self.multi.push(p.id);
+                                    }
+                                    self.selected = Some(p.id);
+                                } else {
+                                    self.multi.clear();
+                                    self.selected = Some(p.id);
+                                }
                             }
                             row_resp.context_menu(|ui| {
                                 if ui
@@ -892,11 +1137,21 @@ impl eframe::App for App {
                             });
                             // 状态文字单独占右侧一块，长名字只会被截断，压不到状态
                             let (status_text, status_color) = if p.checking {
-                                ("正在检查…", egui::Color32::from_rgb(122, 170, 247))
+                                (
+                                    "正在检查…".to_string(),
+                                    egui::Color32::from_rgb(122, 170, 247),
+                                )
+                            } else if p.dirty > 0
+                                && matches!(p.state, CheckState::Behind | CheckState::Diverged)
+                            {
+                                (
+                                    format!("{} · {} 处改动", p.state.label(), p.dirty),
+                                    egui::Color32::from_rgb(232, 170, 60),
+                                )
                             } else {
-                                (p.state.label(), p.state.color())
+                                (p.state.label().to_string(), p.state.color())
                             };
-                            let status_w = (text_width(ui, status_text, 11.0) + 4.0)
+                            let status_w = (text_width(ui, &status_text, 11.0) + 4.0)
                                 .min(row_rect.width() * 0.4);
                             let mut tail = ui.new_child(
                                 egui::UiBuilder::new()
@@ -1438,6 +1693,7 @@ impl eframe::App for App {
         self.settings_window(&ctx);
         self.add_window(&ctx);
         self.delete_window(&ctx);
+        self.batch_delete_window(&ctx);
         self.reset_window(&ctx);
         self.toast_window(&ctx);
     }
@@ -1497,6 +1753,22 @@ fn sort_projects(list: &mut [Project], mode: u8, desc: bool) {
     };
     // 置顶项永远在最前；同一组内按所选规则排（sort_by 稳定，默认顺序不会被搅乱）
     list.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| key(a, b)));
+}
+
+fn state_filter_label(filter: u8) -> &'static str {
+    match filter {
+        1 => "有更新",
+        2 => "检查失败",
+        _ => "全部状态",
+    }
+}
+
+fn state_matches(state: CheckState, filter: u8) -> bool {
+    match filter {
+        1 => matches!(state, CheckState::Behind | CheckState::Diverged),
+        2 => state == CheckState::Error,
+        _ => true,
+    }
 }
 
 fn log_level_label(level: u8) -> &'static str {
@@ -1971,6 +2243,48 @@ impl App {
                     let _ = self.tx.send(Cmd::LoadStarsAll);
                 }
                 settings_hint(ui, "进度见顶部状态栏与运行日志");
+            });
+            ui.end_row();
+            ui.label("配置备份");
+            ui.horizontal(|ui| {
+                if ui.button("导出…").clicked() {
+                    if let Some(path) = pick_save_path("导出 GitWatch 配置", "gitwatch-config.json")
+                    {
+                        let cfg = config::Config {
+                            settings: self.draft.clone(),
+                            projects: self.shared.lock().unwrap().projects.clone(),
+                            next_id: 0,
+                        };
+                        match config::export_to(&path, &cfg) {
+                            Ok(()) => self.log(
+                                LogLevel::Ok,
+                                "配置",
+                                format!("已导出到 {}", path.display()),
+                            ),
+                            Err(e) => self.log(LogLevel::Error, "配置", format!("导出失败: {e}")),
+                        }
+                    }
+                }
+                if ui.button("导入…").clicked() {
+                    if let Some(path) = pick_file("选择要导入的 GitWatch 配置文件") {
+                        match config::read_from(&path) {
+                            Ok(cfg) => {
+                                let (added, skipped) = {
+                                    let mut s = self.shared.lock().unwrap();
+                                    crate::model::merge_imported(&mut s.projects, cfg.projects)
+                                };
+                                self.log(
+                                    LogLevel::Ok,
+                                    "配置",
+                                    format!("导入完成：新增 {added} 个，跳过 {skipped} 个已存在"),
+                                );
+                                self.save_now();
+                            }
+                            Err(e) => self.log(LogLevel::Error, "配置", format!("导入失败: {e}")),
+                        }
+                    }
+                }
+                settings_hint(ui, "导出含设置与项目列表；导入按名称去重，不动已有项目");
             });
             ui.end_row();
             ui.label("配置文件");
