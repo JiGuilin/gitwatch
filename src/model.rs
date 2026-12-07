@@ -348,15 +348,27 @@ pub fn short_sha(s: &str) -> String {
     }
 }
 
+/// 发布里的一个附件
+#[derive(Clone, Debug, Default)]
+pub struct AssetInfo {
+    pub name: String,
+    pub url: String,
+    pub size: u64,
+}
+
 /// GitHub Releases 里的一条发布（只留界面上要显示的字段）
 #[derive(Clone, Debug, Default)]
 pub struct ReleaseInfo {
     pub tag: String,
     pub name: String,
     pub published: String,
+    /// 默认下载地址（多附件时挑当前平台最合适的一个）
     pub url: String,
     pub size: u64,
     pub prerelease: bool,
+    /// 版本页面，能看到全部附件
+    pub page: String,
+    pub assets: Vec<AssetInfo>,
 }
 
 #[derive(Clone, Debug, Default)]

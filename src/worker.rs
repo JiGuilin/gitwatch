@@ -710,6 +710,8 @@ fn parse_tags(v: &serde_json::Value) -> Vec<ReleaseInfo> {
                     .to_string(),
                 size: 0,
                 prerelease: false,
+                page: String::new(),
+                assets: Vec::new(),
             })
         })
         .collect()
@@ -788,7 +790,40 @@ fn fetch_json(url: &str) -> Result<serde_json::Value, String> {
     serde_json::from_str(out.stdout.trim()).map_err(|_| brief(&out.stdout))
 }
 
-/// 从 releases JSON 里挑界面要的部分：跳过草稿，优先给 exe 的下载地址
+/// 附件优先级：只要 .exe，排除 ARM / 32 位，x64 最高分
+fn asset_rank(name: &str) -> Option<i32> {
+    let n = name.to_lowercase();
+    if !n.ends_with(".exe") {
+        return None;
+    }
+    if ["aarch64", "arm64", "armv7", "arm32", "i686", "i386", "ia64"]
+        .iter()
+        .any(|h| n.contains(h))
+    {
+        return None;
+    }
+    let mut score = 0;
+    for (k, v) in [
+        ("x86_64", 10),
+        ("amd64", 10),
+        ("x64", 9),
+        ("win64", 8),
+        ("windows", 5),
+        ("win", 4),
+        ("64", 3),
+    ] {
+        if n.contains(k) {
+            score += v;
+            break;
+        }
+    }
+    if n.contains("portable") {
+        score -= 1;
+    }
+    Some(score)
+}
+
+/// 从 releases JSON 里挑界面要的部分：跳过草稿，多附件时挑一个当前平台能用的
 fn parse_releases(v: &serde_json::Value) -> Vec<ReleaseInfo> {
     let Some(arr) = v.as_array() else {
         return Vec::new();
@@ -806,24 +841,45 @@ fn parse_releases(v: &serde_json::Value) -> Vec<ReleaseInfo> {
         if tag.is_empty() {
             continue;
         }
-        let mut url = r
+        let page = r
             .get("html_url")
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .to_string();
-        let mut size = 0u64;
-        if let Some(assets) = r.get("assets").and_then(|x| x.as_array()) {
-            for a in assets {
-                let an = a.get("name").and_then(|x| x.as_str()).unwrap_or("");
-                if an.ends_with(".exe") {
-                    if let Some(u) = a.get("browser_download_url").and_then(|x| x.as_str()) {
-                        url = u.to_string();
-                    }
-                    size = a.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
-                    break;
+        let mut assets: Vec<AssetInfo> = Vec::new();
+        if let Some(arr) = r.get("assets").and_then(|x| x.as_array()) {
+            for a in arr {
+                let name = a
+                    .get("name")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let url = a
+                    .get("browser_download_url")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if name.is_empty() || url.is_empty() {
+                    continue;
                 }
+                assets.push(AssetInfo {
+                    name,
+                    url,
+                    size: a.get("size").and_then(|x| x.as_u64()).unwrap_or(0),
+                });
             }
         }
+        // 一个版本常有好几个 exe（x64 / arm64 / portable），别让 aarch64 抢在前面
+        let best = assets
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| asset_rank(&a.name).map(|s| (s, i)))
+            .max_by_key(|(s, _)| *s)
+            .map(|(_, i)| i);
+        let (url, size) = match best {
+            Some(i) => (assets[i].url.clone(), assets[i].size),
+            None => (page.clone(), 0),
+        };
         out.push(ReleaseInfo {
             tag,
             name: r
@@ -846,6 +902,8 @@ fn parse_releases(v: &serde_json::Value) -> Vec<ReleaseInfo> {
                 .get("prerelease")
                 .and_then(|x| x.as_bool())
                 .unwrap_or(false),
+            page,
+            assets,
         });
     }
     out
@@ -1369,6 +1427,28 @@ mod tests {
             "https://gitlab.com/api/v4/projects/o%2Fsub%2Fr/releases"
         );
         assert!(release_urls("https://example.com/o/r").is_none());
+    }
+
+    #[test]
+    fn asset_rank_prefers_x64_and_rejects_arm() {
+        assert!(asset_rank("rustdesk-1.5.4-aarch64.exe").is_none());
+        assert!(asset_rank("tool-1.0-x86_64.exe").unwrap() > asset_rank("tool-1.0.exe").unwrap());
+        assert!(asset_rank("lib.dll").is_none());
+    }
+
+    #[test]
+    fn parse_releases_picks_the_x64_asset_over_arm() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"[{"tag_name":"v1","html_url":"https://p","assets":[
+                 {"name":"app-1.0-aarch64.exe","size":1,"browser_download_url":"https://a/arm.exe"},
+                 {"name":"app-1.0-x86_64.exe","size":2,"browser_download_url":"https://a/x64.exe"}]}]"#,
+        )
+        .unwrap();
+        let list = parse_releases(&v);
+        assert_eq!(list[0].url, "https://a/x64.exe");
+        assert_eq!(list[0].size, 2);
+        assert_eq!(list[0].assets.len(), 2);
+        assert_eq!(list[0].page, "https://p");
     }
 
     #[test]

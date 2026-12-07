@@ -2508,6 +2508,16 @@ impl App {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
+                                        if !r.page.is_empty()
+                                            && ui
+                                                .small_button("页面")
+                                                .on_hover_text(
+                                                    "在浏览器里打开这个版本，能看到全部附件",
+                                                )
+                                                .clicked()
+                                        {
+                                            let _ = open::that(&r.page);
+                                        }
                                         if r.url.is_empty() {
                                             ui.label(
                                                 egui::RichText::new("无附件")
@@ -2524,6 +2534,30 @@ impl App {
                                     },
                                 );
                             });
+                            if r.assets.len() > 1 {
+                                egui::CollapsingHeader::new(
+                                    egui::RichText::new(format!("{} 个附件", r.assets.len()))
+                                        .size(11.0),
+                                )
+                                .id_salt(format!("assets_{}", r.tag))
+                                .show(ui, |ui| {
+                                    for a in r.assets.iter() {
+                                        ui.horizontal(|ui| {
+                                            ui.label(egui::RichText::new(&a.name).size(11.0));
+                                            if a.size > 0 {
+                                                ui.label(
+                                                    egui::RichText::new(fmt_size(a.size))
+                                                        .size(10.0)
+                                                        .color(egui::Color32::from_gray(130)),
+                                                );
+                                            }
+                                            if ui.small_button("下载").clicked() {
+                                                let _ = open::that(&a.url);
+                                            }
+                                        });
+                                    }
+                                });
+                            }
                         }
                     });
             });
