@@ -25,6 +25,7 @@ pub struct App {
     log_filter: String,
     show_add: bool,
     show_settings: bool,
+    settings_tab: u8,
     add_input: String,
     add_name: String,
     add_branch: String,
@@ -234,6 +235,7 @@ impl App {
             log_filter: String::new(),
             show_add: false,
             show_settings: false,
+            settings_tab: 0,
             add_input: String::new(),
             add_name: String::new(),
             add_branch: String::new(),
@@ -572,9 +574,14 @@ impl App {
             }
         }
 
-        let same = { self.shared.lock().unwrap().settings.clone() };
-        if self.draft != same {
-            self.push_settings();
+        let stored = { self.shared.lock().unwrap().settings.clone() };
+        if self.draft != stored {
+            // 拖动滑杆时先攒着，松手后一次写入，避免每帧写配置文件、反复重排定时器
+            if self.show_settings && ctx.input(|i| i.pointer.any_down()) {
+                ctx.request_repaint_after(Duration::from_millis(120));
+            } else {
+                self.push_settings();
+            }
         }
 
         ctx.request_repaint_after(Duration::from_millis(400));
@@ -1062,6 +1069,77 @@ impl eframe::App for App {
     }
 }
 
+const SETTINGS_TABS: [&str; 4] = ["定时检查", "通知", "Git 行为", "外观与数据"];
+
+fn settings_hint(ui: &mut egui::Ui, text: impl Into<String>) {
+    ui.label(
+        egui::RichText::new(text.into())
+            .size(11.0)
+            .color(egui::Color32::from_gray(135)),
+    );
+}
+
+fn settings_section(ui: &mut egui::Ui, title: &str, hint: &str) {
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new(title).strong().size(13.0));
+    if !hint.is_empty() {
+        settings_hint(ui, hint);
+    }
+    ui.add_space(2.0);
+}
+
+fn settings_grid(id: &str) -> egui::Grid {
+    egui::Grid::new(id)
+        .num_columns(2)
+        .spacing([14.0, 8.0])
+        .min_col_width(104.0)
+}
+
+fn settings_slider_u32(
+    ui: &mut egui::Ui,
+    value: &mut u32,
+    range: std::ops::RangeInclusive<i32>,
+    suffix: &str,
+) {
+    let mut v = (*value).min(i32::MAX as u32) as i32;
+    if ui
+        .add(egui::Slider::new(&mut v, range).suffix(suffix))
+        .changed()
+    {
+        *value = v.max(0) as u32;
+    }
+}
+
+fn settings_slider_u64(
+    ui: &mut egui::Ui,
+    value: &mut u64,
+    range: std::ops::RangeInclusive<i32>,
+    suffix: &str,
+) {
+    let mut v = (*value).min(i32::MAX as u64) as i32;
+    if ui
+        .add(egui::Slider::new(&mut v, range).suffix(suffix))
+        .changed()
+    {
+        *value = v.max(0) as u64;
+    }
+}
+
+fn settings_slider_usize(
+    ui: &mut egui::Ui,
+    value: &mut usize,
+    range: std::ops::RangeInclusive<i32>,
+    suffix: &str,
+) {
+    let mut v = (*value).min(i32::MAX as usize) as i32;
+    if ui
+        .add(egui::Slider::new(&mut v, range).suffix(suffix))
+        .changed()
+    {
+        *value = v.max(1) as usize;
+    }
+}
+
 impl App {
     fn settings_window(&mut self, ctx: &egui::Context) {
         if !self.show_settings {
@@ -1071,313 +1149,441 @@ impl App {
         egui::Window::new("设置")
             .open(&mut open)
             .resizable(true)
-            .default_width(560.0)
+            .default_width(660.0)
+            .default_height(560.0)
+            .min_width(560.0)
+            .min_height(400.0)
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(520.0)
-                    .show(ui, |ui| {
-                        ui.label(egui::RichText::new("定时检查").strong());
-                        egui::Grid::new("s1")
-                            .num_columns(2)
-                            .spacing([14.0, 8.0])
-                            .show(ui, |ui| {
-                                ui.label("检查间隔");
-                                ui.horizontal(|ui| {
-                                    let mut v = self.draft.interval_minutes as i32;
-                                    if ui
-                                        .add(egui::Slider::new(&mut v, 0..=1440).suffix(" 分钟"))
-                                        .changed()
-                                    {
-                                        self.draft.interval_minutes = v.max(0) as u32;
-                                    }
-                                    if ui.button("30 分").clicked() {
-                                        self.draft.interval_minutes = 30;
-                                    }
-                                    if ui.button("1 小时").clicked() {
-                                        self.draft.interval_minutes = 60;
-                                    }
-                                    if ui.button("手动").clicked() {
-                                        self.draft.interval_minutes = 0;
-                                    }
-                                });
-                                ui.end_row();
-                                ui.label("并发数");
-                                ui.horizontal(|ui| {
-                                    let mut par = self.draft.check_parallelism as i32;
-                                    if ui
-                                        .add(egui::Slider::new(&mut par, 0..=8).suffix(" 个"))
-                                        .changed()
-                                    {
-                                        self.draft.check_parallelism = par.max(0) as u32;
-                                    }
-                                    ui.label(
-                                        egui::RichText::new("0 = 按 CPU 自动")
-                                            .size(11.0)
-                                            .color(egui::Color32::from_gray(130)),
-                                    );
-                                });
-                                ui.end_row();
-                                ui.label("启动时检查");
-                                ui.checkbox(&mut self.draft.check_on_start, "启动后立即检查一次");
-                                ui.end_row();
-                                ui.label("开机自启");
-                                let mut autostart = self.draft.autostart;
-                                if ui
-                                    .checkbox(&mut autostart, "随 Windows 开机启动（后台运行）")
-                                    .changed()
-                                {
-                                    self.draft.autostart = autostart;
-                                    match crate::autostart::apply(autostart) {
-                                        Ok(_) => self.log(
-                                            LogLevel::Ok,
-                                            "设置",
-                                            if autostart {
-                                                "已启用开机自启"
-                                            } else {
-                                                "已关闭开机自启"
-                                            },
-                                        ),
-                                        Err(e) => self.log(LogLevel::Error, "设置", e),
-                                    }
-                                }
-                                ui.end_row();
-                                ui.label("关闭窗口时");
-                                egui::ComboBox::from_label("")
-                                    .selected_text(self.draft.on_close.label())
-                                    .show_ui(ui, |ui| {
-                                        for v in [OnClose::Hide, OnClose::Minimize, OnClose::Exit] {
-                                            ui.selectable_value(
-                                                &mut self.draft.on_close,
-                                                v,
-                                                v.label(),
-                                            );
-                                        }
-                                    });
-                                ui.end_row();
-                            });
-
-                        ui.add_space(8.0);
-                        ui.label(egui::RichText::new("通知").strong());
-                        egui::Grid::new("s2")
-                            .num_columns(2)
-                            .spacing([14.0, 8.0])
-                            .show(ui, |ui| {
-                                ui.label("启用弹窗");
-                                ui.checkbox(
-                                    &mut self.draft.toast_enabled,
-                                    "有更新时在屏幕角落弹出提醒",
-                                );
-                                ui.end_row();
-                                ui.label("显示时长");
-                                let mut secs = self.draft.toast_seconds as i32;
-                                if ui
-                                    .add(egui::Slider::new(&mut secs, 3..=120).suffix(" 秒"))
-                                    .changed()
-                                {
-                                    self.draft.toast_seconds = secs.max(3) as u32;
-                                }
-                                ui.end_row();
-                                ui.label("弹窗位置");
-                                egui::ComboBox::from_label("")
-                                    .selected_text(self.draft.toast_corner.label())
-                                    .show_ui(ui, |ui| {
-                                        for v in [
-                                            Corner::BottomRight,
-                                            Corner::BottomLeft,
-                                            Corner::TopRight,
-                                            Corner::TopLeft,
-                                        ] {
-                                            ui.selectable_value(
-                                                &mut self.draft.toast_corner,
-                                                v,
-                                                v.label(),
-                                            );
-                                        }
-                                    });
-                                ui.end_row();
-                                ui.label("弹窗宽度");
-                                ui.add(
-                                    egui::Slider::new(&mut self.draft.toast_width, 260.0..=760.0)
-                                        .suffix(" px"),
-                                );
-                                ui.end_row();
-                                ui.label("最多列出");
-                                let mut n = self.draft.toast_max_items as i32;
-                                if ui
-                                    .add(egui::Slider::new(&mut n, 1..=20).suffix(" 项"))
-                                    .changed()
-                                {
-                                    self.draft.toast_max_items = n.max(1) as usize;
-                                }
-                                ui.end_row();
-                                ui.label("测试弹窗");
-                                if ui.button("弹一个测试通知").clicked() {
-                                    self.toast = Some(ToastView {
-                                        title: "测试通知 · 样式预览".into(),
-                                        lines: vec![
-                                            "这是一个示例提醒".into(),
-                                            "project-x · 落后 3 个提交".into(),
-                                        ],
-                                        has_error: false,
-                                        until: Instant::now()
-                                            + Duration::from_secs(
-                                                self.draft.toast_seconds.max(3) as u64
-                                            ),
-                                    });
-                                }
-                                ui.end_row();
-                            });
-
-                        ui.add_space(8.0);
-                        ui.label(egui::RichText::new("Git 行为").strong());
-                        egui::Grid::new("s3")
-                            .num_columns(2)
-                            .spacing([14.0, 8.0])
-                            .show(ui, |ui| {
-                                ui.label("更新方式");
-                                egui::ComboBox::from_label("")
-                                    .selected_text(self.draft.pull_mode.label())
-                                    .show_ui(ui, |ui| {
-                                        for v in [
-                                            PullMode::FastForward,
-                                            PullMode::Rebase,
-                                            PullMode::Merge,
-                                        ] {
-                                            ui.selectable_value(
-                                                &mut self.draft.pull_mode,
-                                                v,
-                                                v.label(),
-                                            );
-                                        }
-                                    });
-                                ui.end_row();
-                                ui.label("fetch 额外参数");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.draft.fetch_extra_args)
-                                        .desired_width(220.0),
-                                );
-                                ui.end_row();
-                                ui.label("本地改动");
-                                ui.checkbox(
-                                    &mut self.draft.auto_stash,
-                                    "更新前自动 stash（pull 后自动 pop）",
-                                );
-                                ui.end_row();
-                                ui.label("忽略 git 代理");
-                                ui.checkbox(
-                                    &mut self.draft.bypass_proxy,
-                                    "跳过 http.proxy（失效代理会导致 fetch 失败）",
-                                );
-                                ui.end_row();
-                                ui.label("镜像前缀");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.draft.mirror_prefix)
-                                        .hint_text("例如 https://gh-proxy.com/")
-                                        .desired_width(280.0),
-                                );
-                                ui.end_row();
-                                ui.label("命令超时");
-                                let mut t = self.draft.git_timeout_secs as i32;
-                                if ui
-                                    .add(egui::Slider::new(&mut t, 15..=1800).suffix(" 秒"))
-                                    .changed()
-                                {
-                                    self.draft.git_timeout_secs = t.max(15) as u64;
-                                }
-                                ui.end_row();
-                                ui.label("克隆目录");
-                                ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.draft.repos_dir)
-                                            .desired_width(250.0),
-                                    );
-                                    if ui.button("默认").clicked() {
-                                        self.draft.repos_dir = config::default_repos_dir()
-                                            .to_string_lossy()
-                                            .to_string();
-                                    }
-                                    if ui.button("打开").clicked() {
-                                        let _ = open::that(&self.draft.repos_dir);
-                                    }
-                                });
-                                ui.end_row();
-                                ui.label("扫描深度");
-                                let mut scan_depth = self.draft.scan_depth as i32;
-                                if ui
-                                    .add(egui::Slider::new(&mut scan_depth, 1..=6).suffix(" 层"))
-                                    .changed()
-                                {
-                                    self.draft.scan_depth = scan_depth.max(1) as u32;
-                                }
-                                ui.end_row();
-                                ui.label("添加时克隆");
-                                ui.checkbox(
-                                    &mut self.draft.auto_clone_on_add,
-                                    "添加 URL 时立即克隆到本地",
-                                );
-                                ui.end_row();
-                            });
-
-                        ui.add_space(8.0);
-                        ui.label(egui::RichText::new("外观与数据").strong());
-                        egui::Grid::new("s4")
-                            .num_columns(2)
-                            .spacing([14.0, 8.0])
-                            .show(ui, |ui| {
-                                ui.label("日志自动滚动");
-                                ui.checkbox(
-                                    &mut self.draft.log_autoscroll,
-                                    "日志面板始终显示最新记录（默认开）",
-                                );
-                                ui.end_row();
-                                ui.label("主题");
-                                ui.horizontal(|ui| {
-                                    ui.selectable_value(&mut self.draft.dark, true, "深色");
-                                    ui.selectable_value(&mut self.draft.dark, false, "浅色");
-                                });
-                                ui.end_row();
-                                ui.label("中文字体");
-                                ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.draft.font_path)
-                                            .hint_text("留空自动探测 (simhei/msyh…)")
-                                            .desired_width(260.0),
-                                    );
-                                    if ui.button("重新加载").clicked() {
-                                        let p = self.draft.font_path.clone();
-                                        install_fonts(ctx, &p);
-                                    }
-                                });
-                                ui.end_row();
-                                ui.label("日志上限");
-                                let mut n = self.draft.max_logs as i32;
-                                if ui
-                                    .add(egui::Slider::new(&mut n, 200..=20000).suffix(" 条"))
-                                    .changed()
-                                {
-                                    self.draft.max_logs = n.max(200) as usize;
-                                }
-                                ui.end_row();
-                                ui.label("配置文件");
-                                ui.horizontal(|ui| {
-                                    ui.label(config::config_path().to_string_lossy().to_string());
-                                    if ui.button("打开目录").clicked() {
-                                        let _ = open::that(config::data_dir());
-                                    }
-                                });
-                                ui.end_row();
-                            });
-                        ui.add_space(8.0);
-                        ui.label(
-                            egui::RichText::new(format!("git: {}", self.git_ver))
-                                .size(11.0)
-                                .color(egui::Color32::from_gray(140)),
-                        );
+                // 分类页签：一次只看一屏，不用在长列表里上下找
+                let mut tab = self.settings_tab;
+                ui.horizontal(|ui| {
+                    for (i, name) in SETTINGS_TABS.iter().enumerate() {
+                        ui.selectable_value(&mut tab, i as u8, *name);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        settings_hint(ui, "改动即时生效并保存");
                     });
+                });
+                if tab != self.settings_tab {
+                    self.settings_tab = tab;
+                }
+                ui.separator();
+
+                // 页脚固定，只让内容区滚动
+                let avail = ui.available_height();
+                let body_h = if avail.is_finite() {
+                    (avail - 36.0).max(180.0)
+                } else {
+                    420.0
+                };
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .max_height(body_h)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        match self.settings_tab {
+                            0 => self.settings_page_schedule(ui),
+                            1 => self.settings_page_notify(ui),
+                            2 => self.settings_page_git(ui),
+                            _ => self.settings_page_appearance(ui, ctx),
+                        }
+                        ui.add_space(8.0);
+                    });
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let tab_name = SETTINGS_TABS
+                        .get(self.settings_tab as usize)
+                        .copied()
+                        .unwrap_or("设置");
+                    if ui
+                        .button("恢复本页默认")
+                        .on_hover_text(format!("把「{tab_name}」里的设置项恢复为默认值"))
+                        .clicked()
+                    {
+                        self.reset_settings_tab(ctx);
+                    }
+                    if ui
+                        .button("全部恢复默认")
+                        .on_hover_text("恢复所有设置项（不影响已添加的项目）")
+                        .clicked()
+                    {
+                        self.reset_all_settings(ctx);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("关闭").clicked() {
+                            self.show_settings = false;
+                        }
+                        settings_hint(ui, format!("git: {}", self.git_ver));
+                    });
+                });
             });
         if !open {
             self.show_settings = false;
         }
+    }
+
+    fn settings_page_schedule(&mut self, ui: &mut egui::Ui) {
+        let summary = match self.draft.interval_minutes {
+            0 => "手动模式：只在点「立即检查」或用托盘菜单时检查".to_string(),
+            m if m < 60 => format!("每 {m} 分钟自动检查一轮"),
+            m if m % 60 == 0 => format!("每 {} 小时自动检查一轮", m / 60),
+            m => format!("每 {} 小时 {} 分钟自动检查一轮", m / 60, m % 60),
+        };
+
+        settings_section(
+            ui,
+            "检查节奏",
+            "定时器只负责发起检查，单个仓库卡住由「Git 行为」里的命令超时兜底",
+        );
+        settings_grid("set_schedule").show(ui, |ui| {
+            ui.label("检查间隔");
+            ui.horizontal(|ui| {
+                settings_slider_u32(ui, &mut self.draft.interval_minutes, 0..=1440, " 分钟");
+                for (label, value) in [("15 分", 15u32), ("30 分", 30), ("1 小时", 60), ("手动", 0)]
+                {
+                    let selected = self.draft.interval_minutes == value;
+                    if ui
+                        .add(egui::Button::new(label).selected(selected))
+                        .clicked()
+                    {
+                        self.draft.interval_minutes = value;
+                    }
+                }
+            });
+            ui.end_row();
+            ui.label("");
+            settings_hint(ui, summary);
+            ui.end_row();
+            ui.label("并发数");
+            ui.horizontal(|ui| {
+                settings_slider_u32(ui, &mut self.draft.check_parallelism, 0..=8, " 个");
+                settings_hint(ui, "0 = 按 CPU 核数自动");
+            });
+            ui.end_row();
+            ui.label("启动时检查");
+            ui.checkbox(&mut self.draft.check_on_start, "启动后立即检查一次");
+            ui.end_row();
+        });
+
+        settings_section(
+            ui,
+            "后台常驻",
+            "不占窗口也能继续检查，关掉窗口不一定结束进程",
+        );
+        let tray_ok = self.tray.is_some();
+        let close_hint = match self.draft.on_close {
+            OnClose::Hide if tray_ok => "关闭窗口后留在托盘，右键托盘图标可立即检查或退出",
+            OnClose::Hide => "当前没有托盘图标，关闭窗口会直接退出程序",
+            OnClose::Minimize => "关闭窗口后缩到任务栏，点任务栏图标可以回来",
+            OnClose::Exit => "关闭窗口即结束进程，定时检查也会停止",
+        };
+        settings_grid("set_background").show(ui, |ui| {
+            ui.label("开机自启");
+            let mut autostart = self.draft.autostart;
+            if ui
+                .checkbox(&mut autostart, "随 Windows 开机启动（带 --background）")
+                .changed()
+            {
+                self.apply_autostart(autostart);
+            }
+            ui.end_row();
+            ui.label("关闭窗口时");
+            egui::ComboBox::from_id_salt("set_close")
+                .selected_text(self.draft.on_close.label())
+                .width(260.0)
+                .show_ui(ui, |ui| {
+                    for v in [OnClose::Hide, OnClose::Minimize, OnClose::Exit] {
+                        ui.selectable_value(&mut self.draft.on_close, v, v.label());
+                    }
+                });
+            ui.end_row();
+            ui.label("");
+            settings_hint(ui, close_hint);
+            ui.end_row();
+        });
+    }
+
+    fn settings_page_notify(&mut self, ui: &mut egui::Ui) {
+        settings_section(
+            ui,
+            "更新提醒",
+            "有仓库落后时在屏幕角落弹一张小卡片，点卡片能直达项目",
+        );
+        settings_grid("set_notify").show(ui, |ui| {
+            ui.label("启用弹窗");
+            ui.checkbox(&mut self.draft.toast_enabled, "有更新时弹出提醒");
+            ui.end_row();
+            ui.label("显示时长");
+            settings_slider_u32(ui, &mut self.draft.toast_seconds, 3..=120, " 秒");
+            ui.end_row();
+            ui.label("弹窗位置");
+            egui::ComboBox::from_id_salt("set_toast_corner")
+                .selected_text(self.draft.toast_corner.label())
+                .width(180.0)
+                .show_ui(ui, |ui| {
+                    for v in [
+                        Corner::BottomRight,
+                        Corner::BottomLeft,
+                        Corner::TopRight,
+                        Corner::TopLeft,
+                    ] {
+                        ui.selectable_value(&mut self.draft.toast_corner, v, v.label());
+                    }
+                });
+            ui.end_row();
+            ui.label("弹窗宽度");
+            ui.add(egui::Slider::new(&mut self.draft.toast_width, 260.0..=760.0).suffix(" px"));
+            ui.end_row();
+            ui.label("最多列出");
+            settings_slider_usize(ui, &mut self.draft.toast_max_items, 1..=20, " 项");
+            ui.end_row();
+            ui.label("测试");
+            if ui.button("弹一个测试通知").clicked() {
+                self.toast = Some(ToastView {
+                    title: "测试通知 · 样式预览".into(),
+                    lines: vec![
+                        "这是一个示例提醒".into(),
+                        "project-x · 落后 3 个提交".into(),
+                    ],
+                    has_error: false,
+                    until: Instant::now()
+                        + Duration::from_secs(self.draft.toast_seconds.max(3) as u64),
+                });
+            }
+            ui.end_row();
+        });
+        ui.add_space(4.0);
+        settings_hint(
+            ui,
+            "弹窗位置与宽度对四个角落都生效，改完可以立刻点「弹一个测试通知」看效果。",
+        );
+    }
+
+    fn settings_page_git(&mut self, ui: &mut egui::Ui) {
+        settings_section(
+            ui,
+            "同步与更新",
+            "fetch / pull 的具体行为，网络不通时优先调这里",
+        );
+        settings_grid("set_git").show(ui, |ui| {
+            ui.label("更新方式");
+            egui::ComboBox::from_id_salt("set_pull_mode")
+                .selected_text(self.draft.pull_mode.label())
+                .width(240.0)
+                .show_ui(ui, |ui| {
+                    for v in [PullMode::FastForward, PullMode::Rebase, PullMode::Merge] {
+                        ui.selectable_value(&mut self.draft.pull_mode, v, v.label());
+                    }
+                });
+            ui.end_row();
+            ui.label("fetch 参数");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.draft.fetch_extra_args)
+                        .hint_text("--prune")
+                        .desired_width(240.0),
+                );
+                settings_hint(ui, "留空表示不加额外参数");
+            });
+            ui.end_row();
+            ui.label("本地改动");
+            ui.checkbox(
+                &mut self.draft.auto_stash,
+                "更新前自动 stash，pull 完再 pop",
+            );
+            ui.end_row();
+            ui.label("命令超时");
+            settings_slider_u64(ui, &mut self.draft.git_timeout_secs, 15..=1800, " 秒");
+            ui.end_row();
+            ui.label("忽略 git 代理");
+            ui.checkbox(
+                &mut self.draft.bypass_proxy,
+                "跳过 http.proxy（失效代理会让 fetch 直接失败）",
+            );
+            ui.end_row();
+            ui.label("镜像前缀");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.draft.mirror_prefix)
+                        .hint_text("例如 https://gh-proxy.com/")
+                        .desired_width(280.0),
+                );
+                settings_hint(ui, "留空 = 直连");
+            });
+            ui.end_row();
+        });
+
+        settings_section(
+            ui,
+            "克隆与扫描",
+            "URL 项目落地成工作副本、批量扫描目录时用到",
+        );
+        settings_grid("set_clone").show(ui, |ui| {
+            ui.label("克隆目录");
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.draft.repos_dir).desired_width(240.0));
+                if ui.button("默认").clicked() {
+                    self.draft.repos_dir =
+                        config::default_repos_dir().to_string_lossy().to_string();
+                }
+                if ui.button("打开").clicked() {
+                    let _ = open::that(&self.draft.repos_dir);
+                }
+            });
+            ui.end_row();
+            ui.label("扫描深度");
+            ui.horizontal(|ui| {
+                settings_slider_u32(ui, &mut self.draft.scan_depth, 1..=6, " 层");
+                settings_hint(ui, "扫描目录时最多往下找几层");
+            });
+            ui.end_row();
+            ui.label("添加时克隆");
+            ui.checkbox(
+                &mut self.draft.auto_clone_on_add,
+                "添加 URL 时立即克隆到本地",
+            );
+            ui.end_row();
+        });
+    }
+
+    fn settings_page_appearance(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        settings_section(ui, "外观", "只影响本机显示，不影响检查行为");
+        settings_grid("set_look").show(ui, |ui| {
+            ui.label("主题");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.draft.dark, true, "深色");
+                ui.selectable_value(&mut self.draft.dark, false, "浅色");
+            });
+            ui.end_row();
+            ui.label("中文字体");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.draft.font_path)
+                        .hint_text("留空自动探测 (simhei/msyh…)")
+                        .desired_width(240.0),
+                );
+                if ui.button("重新加载").clicked() {
+                    let p = self.draft.font_path.clone();
+                    install_fonts(ctx, &p);
+                }
+            });
+            ui.end_row();
+            ui.label("日志自动滚动");
+            ui.checkbox(&mut self.draft.log_autoscroll, "日志面板始终显示最新记录");
+            ui.end_row();
+            ui.label("日志上限");
+            ui.horizontal(|ui| {
+                settings_slider_usize(ui, &mut self.draft.max_logs, 200..=20000, " 条");
+                settings_hint(ui, "超出后丢弃最旧的记录");
+            });
+            ui.end_row();
+        });
+
+        settings_section(ui, "数据与关于", "配置和日志都放在这个目录下");
+        settings_grid("set_data").show(ui, |ui| {
+            ui.label("配置文件");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(config::config_path().to_string_lossy().to_string())
+                            .size(12.0),
+                    )
+                    .truncate(),
+                );
+                if ui.button("打开目录").clicked() {
+                    let _ = open::that(config::data_dir());
+                }
+                if ui.button("打开配置").clicked() {
+                    let _ = open::that(config::config_path());
+                }
+            });
+            ui.end_row();
+            ui.label("版本");
+            settings_hint(
+                ui,
+                format!("GitWatch {} · {}", env!("CARGO_PKG_VERSION"), self.git_ver),
+            );
+            ui.end_row();
+        });
+    }
+
+    /// 开机自启需要同步写注册表，不能只改配置
+    fn apply_autostart(&mut self, enabled: bool) {
+        if self.draft.autostart == enabled {
+            return;
+        }
+        self.draft.autostart = enabled;
+        match crate::autostart::apply(enabled) {
+            Ok(()) => self.log(
+                LogLevel::Ok,
+                "设置",
+                if enabled {
+                    "已启用开机自启"
+                } else {
+                    "已关闭开机自启"
+                },
+            ),
+            Err(e) => self.log(LogLevel::Error, "设置", e),
+        }
+    }
+
+    fn reset_settings_tab(&mut self, ctx: &egui::Context) {
+        let d = Settings::default();
+        match self.settings_tab {
+            0 => {
+                self.draft.interval_minutes = d.interval_minutes;
+                self.draft.check_parallelism = d.check_parallelism;
+                self.draft.check_on_start = d.check_on_start;
+                self.draft.on_close = d.on_close;
+                self.apply_autostart(d.autostart);
+            }
+            1 => {
+                self.draft.toast_enabled = d.toast_enabled;
+                self.draft.toast_seconds = d.toast_seconds;
+                self.draft.toast_width = d.toast_width;
+                self.draft.toast_corner = d.toast_corner;
+                self.draft.toast_max_items = d.toast_max_items;
+            }
+            2 => {
+                self.draft.pull_mode = d.pull_mode;
+                self.draft.fetch_extra_args = d.fetch_extra_args;
+                self.draft.git_timeout_secs = d.git_timeout_secs;
+                self.draft.auto_stash = d.auto_stash;
+                self.draft.bypass_proxy = d.bypass_proxy;
+                self.draft.mirror_prefix = d.mirror_prefix;
+                self.draft.repos_dir = config::default_repos_dir().to_string_lossy().to_string();
+                self.draft.scan_depth = d.scan_depth;
+                self.draft.auto_clone_on_add = d.auto_clone_on_add;
+            }
+            _ => {
+                self.draft.dark = d.dark;
+                self.draft.font_path = d.font_path;
+                self.draft.log_autoscroll = d.log_autoscroll;
+                self.draft.max_logs = d.max_logs;
+                install_fonts(ctx, &self.draft.font_path);
+            }
+        }
+        let tab_name = SETTINGS_TABS
+            .get(self.settings_tab as usize)
+            .copied()
+            .unwrap_or("设置");
+        self.log(
+            LogLevel::Info,
+            "设置",
+            format!("已恢复「{tab_name}」默认值"),
+        );
+    }
+
+    fn reset_all_settings(&mut self, ctx: &egui::Context) {
+        let d = Settings {
+            repos_dir: config::default_repos_dir().to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        self.apply_autostart(d.autostart);
+        self.draft = d;
+        install_fonts(ctx, &self.draft.font_path);
+        self.log(LogLevel::Info, "设置", "已恢复全部默认设置");
     }
 
     fn add_window(&mut self, ctx: &egui::Context) {
