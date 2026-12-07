@@ -292,11 +292,11 @@ impl App {
 
     fn add_local(&mut self, path: String) {
         let p = PathBuf::from(&path);
-        if !p.join(".git").exists() {
+        if !is_repo(&p) {
             self.log(
                 LogLevel::Error,
                 "添加",
-                format!("{path} 不是 git 仓库（缺少 .git 目录）"),
+                format!("{path} 不是 Git/SVN 仓库（缺少 .git 或 .svn 目录）"),
             );
             return;
         }
