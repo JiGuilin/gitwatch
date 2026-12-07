@@ -150,6 +150,15 @@ fn pick_folder() -> Option<PathBuf> {
     }
 }
 
+fn short_time(s: &str) -> String {
+    // "2026-12-07 11:20" -> "12-07 11:20"
+    if s.len() >= 16 && s.as_bytes().get(4) == Some(&b'-') {
+        s[5..].to_string()
+    } else {
+        s.to_string()
+    }
+}
+
 fn norm_path(p: &str) -> String {
     p.trim()
         .trim_end_matches(['\\', '/'])
@@ -694,14 +703,30 @@ impl eframe::App for App {
                                     p.state.color()
                                 };
                                 ui.colored_label(dot, "●");
-                                let title = if p.name.is_empty() {
-                                    "(未命名)"
-                                } else {
-                                    p.name.as_str()
-                                };
-                                if ui.selectable_label(sel, title).clicked() {
-                                    self.selected = Some(p.id);
-                                }
+                                ui.vertical(|ui| {
+                                    let title = if p.name.is_empty() {
+                                        "(未命名)"
+                                    } else {
+                                        p.name.as_str()
+                                    };
+                                    if ui.selectable_label(sel, title).clicked() {
+                                        self.selected = Some(p.id);
+                                    }
+                                    let sub = if !p.last_update.is_empty() {
+                                        format!("更新 {}", short_time(&p.last_update))
+                                    } else if !p.remote_time.is_empty() {
+                                        format!("远程 {}", short_time(&p.remote_time))
+                                    } else {
+                                        String::new()
+                                    };
+                                    if !sub.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new(sub)
+                                                .size(10.0)
+                                                .color(egui::Color32::from_gray(120)),
+                                        );
+                                    }
+                                });
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -840,6 +865,20 @@ impl eframe::App for App {
                             if lh.is_empty() { "—".to_string() } else { lh },
                             if rh.is_empty() { "—".to_string() } else { rh }
                         ));
+                        ui.end_row();
+                        ui.label("远程最新提交");
+                        ui.label(if p.remote_time.is_empty() {
+                            "—".to_string()
+                        } else {
+                            p.remote_time.clone()
+                        });
+                        ui.end_row();
+                        ui.label("最后更新");
+                        ui.label(if p.last_update.is_empty() {
+                            "从未".to_string()
+                        } else {
+                            p.last_update.clone()
+                        });
                         ui.end_row();
                         ui.label("最近检查");
                         ui.label(if p.last_check.is_empty() { "从未" } else { p.last_check.as_str() });

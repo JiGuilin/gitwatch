@@ -213,6 +213,12 @@ pub struct Project {
     /// 仅运行时使用：正在检查/更新/克隆
     #[serde(skip)]
     pub checking: bool,
+    /// 远程分支最新提交时间（YYYY-MM-DD HH:MM）
+    #[serde(default)]
+    pub remote_time: String,
+    /// 最近一次成功拉取更新的时间
+    #[serde(default)]
+    pub last_update: String,
     /// 上次已通知过的远程 HEAD（用于通知去重）
     #[serde(default)]
     pub notified_remote_head: String,
@@ -238,6 +244,8 @@ impl Default for Project {
             last_check: String::new(),
             last_error: String::new(),
             checking: false,
+            remote_time: String::new(),
+            last_update: String::new(),
             notified_remote_head: String::new(),
             notified_error: String::new(),
         }

@@ -168,7 +168,30 @@ pub struct CheckResult {
     pub branch: String,
     pub url: String,
     pub note: String,
+    pub remote_time: String,
     pub log_lines: Vec<String>,
+}
+
+pub fn commit_time(path: &Path, rev: &str, s: &Settings) -> String {
+    let out = run_git(
+        Some(path),
+        &git_args(
+            s,
+            &[
+                "log",
+                "-1",
+                "--format=%cd",
+                "--date=format:%Y-%m-%d %H:%M",
+                rev,
+            ],
+        ),
+        timeout_of(s),
+    );
+    if out.ok {
+        out.stdout.trim().to_string()
+    } else {
+        String::new()
+    }
 }
 
 pub fn current_branch(path: &Path, s: &Settings) -> Option<String> {
@@ -229,6 +252,7 @@ pub fn check_local(project: &Project, s: &Settings) -> CheckResult {
         branch: project.branch.clone(),
         url: project.url.clone(),
         note: String::new(),
+        remote_time: String::new(),
         log_lines: Vec::new(),
     };
     if !path.join(".git").exists() {
@@ -291,6 +315,8 @@ pub fn check_local(project: &Project, s: &Settings) -> CheckResult {
         return res;
     }
 
+    res.remote_time = commit_time(&path, &format!("refs/remotes/{upstream}"), s);
+
     let behind = run_git(
         Some(&path),
         &git_args(s, &["rev-list", "--count", &format!("HEAD..{upstream}")]),
@@ -330,6 +356,7 @@ pub fn check_remote(project: &Project, s: &Settings) -> CheckResult {
         branch: project.branch.clone(),
         url: project.url.clone(),
         note: String::new(),
+        remote_time: String::new(),
         log_lines: Vec::new(),
     };
     if res.url.trim().is_empty() {

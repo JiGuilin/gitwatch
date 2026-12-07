@@ -26,6 +26,7 @@ fn err_result(p: &Project, note: &str) -> CheckResult {
         branch: p.branch.clone(),
         url: p.url.clone(),
         note: note.to_string(),
+        remote_time: String::new(),
         log_lines: Vec::new(),
     }
 }
@@ -81,6 +82,7 @@ fn apply_result(store: &Store, pid: u64, res: &CheckResult, settings: &Settings)
         }
         p.last_check = now;
         p.checking = false;
+        p.remote_time = res.remote_time.clone();
         p.last_error = if res.state == CheckState::Error {
             res.note.clone()
         } else {
@@ -319,6 +321,10 @@ pub fn update_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
     {
         let mut s = store.lock().unwrap();
         if ok {
+            let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
+            if let Some(pp) = s.projects.iter_mut().find(|x| x.id == id) {
+                pp.last_update = stamp;
+            }
             s.log(LogLevel::Ok, &p.name, "更新完成");
             if !text.trim().is_empty() {
                 s.log(LogLevel::Info, &p.name, text.clone());
