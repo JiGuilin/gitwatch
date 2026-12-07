@@ -577,6 +577,88 @@ impl App {
     }
 
     /// 列表可见性：关键字 + 类型 + 状态。点击时的范围选择也走这套规则
+    /// 顶部那一条：添加 / 立即检查 / 全部更新 / 状态 / 设置
+    fn top_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        busy: bool,
+        last_check: Option<std::time::Instant>,
+        stars_progress: Option<(usize, usize)>,
+        projects: &[Project],
+    ) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                self.logo.id(),
+                egui::vec2(22.0, 22.0),
+            )));
+            ui.heading("GitWatch")
+                .on_hover_text("仓库更新监视 · 关闭窗口后仍在托盘运行");
+            ui.separator();
+            if ui.button("＋ 添加项目").clicked() {
+                self.show_add = true;
+            }
+            if ui
+                .add_enabled(!busy, egui::Button::new("立即检查"))
+                .clicked()
+            {
+                let _ = self.tx.send(Cmd::CheckAll);
+            }
+            let update_count = projects
+                .iter()
+                .filter(|p| {
+                    p.enabled && matches!(p.state, CheckState::Behind | CheckState::Diverged)
+                })
+                .count();
+            if ui
+                .add_enabled(
+                    !busy && update_count > 0,
+                    egui::Button::new(format!("全部更新 ({update_count})")),
+                )
+                .clicked()
+            {
+                for p in projects.iter().filter(|p| {
+                    p.enabled && matches!(p.state, CheckState::Behind | CheckState::Diverged)
+                }) {
+                    let _ = self.tx.send(Cmd::Update(p.id));
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("设置").clicked() {
+                    self.show_settings = true;
+                }
+                let mut status = if busy {
+                    "正在检查…".to_string()
+                } else {
+                    match last_check {
+                        None => "尚未检查".to_string(),
+                        Some(t) => fmt_ago(t.elapsed().as_secs()),
+                    }
+                };
+                if self.draft.interval_minutes > 0 {
+                    let elapsed = last_check
+                        .map(|t| t.elapsed().as_secs() as u32)
+                        .unwrap_or(0);
+                    let remain = self
+                        .draft
+                        .interval_minutes
+                        .saturating_mul(60)
+                        .saturating_sub(elapsed);
+                    status.push_str(&format!(" · {}", fmt_wait(remain)));
+                }
+                if let Some((done, total)) = stars_progress {
+                    status.push_str(&format!(" · Star {done}/{total}"));
+                }
+                ui.label(
+                    egui::RichText::new(status)
+                        .size(12.0)
+                        .color(egui::Color32::from_gray(150)),
+                );
+            });
+        });
+        ui.add_space(4.0);
+    }
+
     /// 改一个项目并落盘：原来 lock / find / save 三段代码散在好几处
     fn save_project(&mut self, id: u64, f: impl FnOnce(&mut Project)) {
         {
@@ -841,7 +923,9 @@ impl App {
             }
         }
 
-        ctx.request_repaint_after(Duration::from_millis(400));
+        // 托盘常驻的空闲态没必要每秒刷 2.5 次；检查中才需要快点走进度
+        let busy_now = { self.shared.lock().unwrap().busy };
+        ctx.request_repaint_after(Duration::from_millis(if busy_now { 400 } else { 1000 }));
     }
 }
 
@@ -938,77 +1022,7 @@ impl eframe::App for App {
         }
 
         egui::Panel::top("top").show(ui, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.add(egui::Image::new(egui::load::SizedTexture::new(
-                    self.logo.id(),
-                    egui::vec2(22.0, 22.0),
-                )));
-                ui.heading("GitWatch")
-                    .on_hover_text("仓库更新监视 · 关闭窗口后仍在托盘运行");
-                ui.separator();
-                if ui.button("＋ 添加项目").clicked() {
-                    self.show_add = true;
-                }
-                if ui
-                    .add_enabled(!busy, egui::Button::new("立即检查"))
-                    .clicked()
-                {
-                    let _ = self.tx.send(Cmd::CheckAll);
-                }
-                let update_count = projects
-                    .iter()
-                    .filter(|p| {
-                        p.enabled && matches!(p.state, CheckState::Behind | CheckState::Diverged)
-                    })
-                    .count();
-                if ui
-                    .add_enabled(
-                        !busy && update_count > 0,
-                        egui::Button::new(format!("全部更新 ({update_count})")),
-                    )
-                    .clicked()
-                {
-                    for p in projects.iter().filter(|p| {
-                        p.enabled && matches!(p.state, CheckState::Behind | CheckState::Diverged)
-                    }) {
-                        let _ = self.tx.send(Cmd::Update(p.id));
-                    }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("设置").clicked() {
-                        self.show_settings = true;
-                    }
-                    let mut status = if busy {
-                        "正在检查…".to_string()
-                    } else {
-                        match last_check {
-                            None => "尚未检查".to_string(),
-                            Some(t) => fmt_ago(t.elapsed().as_secs()),
-                        }
-                    };
-                    if self.draft.interval_minutes > 0 {
-                        let elapsed = last_check
-                            .map(|t| t.elapsed().as_secs() as u32)
-                            .unwrap_or(0);
-                        let remain = self
-                            .draft
-                            .interval_minutes
-                            .saturating_mul(60)
-                            .saturating_sub(elapsed);
-                        status.push_str(&format!(" · {}", fmt_wait(remain)));
-                    }
-                    if let Some((done, total)) = stars_progress {
-                        status.push_str(&format!(" · Star {done}/{total}"));
-                    }
-                    ui.label(
-                        egui::RichText::new(status)
-                            .size(12.0)
-                            .color(egui::Color32::from_gray(150)),
-                    );
-                });
-            });
-            ui.add_space(4.0);
+            self.top_bar(ui, busy, last_check, stars_progress, &projects)
         });
 
         egui::Panel::left("list")
