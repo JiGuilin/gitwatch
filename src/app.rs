@@ -20,6 +20,7 @@ pub struct App {
     draft: Settings,
     selected: Option<u64>,
     filter: String,
+    kind_filter: u8,
     log_filter: String,
     show_add: bool,
     show_settings: bool,
@@ -223,6 +224,7 @@ impl App {
             draft,
             selected: None,
             filter: String::new(),
+            kind_filter: 0,
             log_filter: String::new(),
             show_add: false,
             show_settings: false,
@@ -674,6 +676,12 @@ impl eframe::App for App {
                         .color(egui::Color32::from_gray(130)),
                 );
                 ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.kind_filter, 0, "全部");
+                    ui.selectable_value(&mut self.kind_filter, 1, "本地");
+                    ui.selectable_value(&mut self.kind_filter, 2, "URL");
+                });
+                ui.add_space(2.0);
                 let w = ui.available_width();
                 ui.add(
                     egui::TextEdit::singleline(&mut self.filter)
@@ -694,6 +702,12 @@ impl eframe::App for App {
                             {
                                 continue;
                             }
+                            let is_local = p.has_local();
+                            if (self.kind_filter == 1 && !is_local)
+                                || (self.kind_filter == 2 && is_local)
+                            {
+                                continue;
+                            }
                             shown += 1;
                             let sel = self.selected == Some(p.id);
                             ui.horizontal(|ui| {
@@ -709,9 +723,21 @@ impl eframe::App for App {
                                     } else {
                                         p.name.as_str()
                                     };
-                                    if ui.selectable_label(sel, title).clicked() {
-                                        self.selected = Some(p.id);
-                                    }
+                                    ui.horizontal(|ui| {
+                                        if ui.selectable_label(sel, title).clicked() {
+                                            self.selected = Some(p.id);
+                                        }
+                                        let (tag, tag_color) = if is_local {
+                                            ("本地", egui::Color32::from_rgb(96, 176, 128))
+                                        } else if !p.url.is_empty() {
+                                            ("URL", egui::Color32::from_rgb(108, 156, 226))
+                                        } else {
+                                            ("无效", egui::Color32::from_rgb(200, 120, 120))
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(tag).size(9.0).color(tag_color),
+                                        );
+                                    });
                                     let sub = if !p.last_update.is_empty() {
                                         format!("更新 {}", short_time(&p.last_update))
                                     } else if !p.remote_time.is_empty() {
@@ -845,6 +871,15 @@ impl eframe::App for App {
                     });
                     ui.add_space(4.0);
                     egui::Grid::new("detail").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                        ui.label("类型");
+                        ui.label(if p.has_local() {
+                            "本地克隆仓库"
+                        } else if !p.url.is_empty() {
+                            "URL 跟踪（未克隆到本地）"
+                        } else {
+                            "无效（既无地址也无本地目录）"
+                        });
+                        ui.end_row();
                         ui.label("远程地址");
                         ui.label(if p.url.is_empty() { "—" } else { p.url.as_str() });
                         ui.end_row();
