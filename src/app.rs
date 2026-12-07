@@ -154,15 +154,6 @@ fn pick_folder() -> Option<PathBuf> {
     }
 }
 
-fn short_time(s: &str) -> String {
-    // "2026-12-07 11:20" -> "12-07 11:20"
-    if s.len() >= 16 && s.as_bytes().get(4) == Some(&b'-') {
-        s[5..].to_string()
-    } else {
-        s.to_string()
-    }
-}
-
 fn norm_path(p: &str) -> String {
     p.trim()
         .trim_end_matches(['\\', '/'])
@@ -264,7 +255,12 @@ impl App {
             const _: () = ();
             let s = app.shared.lock().unwrap();
             app.selected = s.projects.first().map(|p| p.id);
-            let msg = format!("GitWatch 启动 · {}", app.git_ver);
+            let svn_ver = crate::svn::version();
+            let msg = if svn_ver.is_empty() {
+                format!("GitWatch 启动 · {}", app.git_ver)
+            } else {
+                format!("GitWatch 启动 · {} · {}", app.git_ver, svn_ver)
+            };
             drop(s);
             app.log(LogLevel::Info, "系统", msg);
             app.log(
@@ -745,52 +741,29 @@ impl eframe::App for App {
                                     p.state.color()
                                 };
                                 ui.colored_label(dot, "●");
-                                ui.vertical(|ui| {
-                                    let title = if p.name.is_empty() {
-                                        "(未命名)"
-                                    } else {
-                                        p.name.as_str()
-                                    };
-                                    ui.horizontal(|ui| {
-                                        if ui.selectable_label(sel, title).clicked() {
-                                            self.selected = Some(p.id);
-                                        }
-                                        let kind = p.kind_label();
-                                        let (tag, tag_color) = if is_local {
-                                            (
-                                                format!("本地·{kind}"),
-                                                egui::Color32::from_rgb(96, 176, 128),
-                                            )
-                                        } else if !p.url.is_empty() {
-                                            (
-                                                format!("URL·{kind}"),
-                                                egui::Color32::from_rgb(108, 156, 226),
-                                            )
-                                        } else {
-                                            (
-                                                "无效".to_string(),
-                                                egui::Color32::from_rgb(200, 120, 120),
-                                            )
-                                        };
-                                        ui.label(
-                                            egui::RichText::new(tag).size(9.0).color(tag_color),
-                                        );
-                                    });
-                                    let sub = if !p.last_update.is_empty() {
-                                        format!("更新 {}", short_time(&p.last_update))
-                                    } else if !p.remote_time.is_empty() {
-                                        format!("远程 {}", short_time(&p.remote_time))
-                                    } else {
-                                        String::new()
-                                    };
-                                    if !sub.is_empty() {
-                                        ui.label(
-                                            egui::RichText::new(sub)
-                                                .size(10.0)
-                                                .color(egui::Color32::from_gray(120)),
-                                        );
-                                    }
-                                });
+                                let title = if p.name.is_empty() {
+                                    "(未命名)"
+                                } else {
+                                    p.name.as_str()
+                                };
+                                if ui.selectable_label(sel, title).clicked() {
+                                    self.selected = Some(p.id);
+                                }
+                                let kind = p.kind_label();
+                                let (tag, tag_color) = if is_local {
+                                    (
+                                        format!("本地·{kind}"),
+                                        egui::Color32::from_rgb(96, 176, 128),
+                                    )
+                                } else if !p.url.is_empty() {
+                                    (
+                                        format!("URL·{kind}"),
+                                        egui::Color32::from_rgb(108, 156, 226),
+                                    )
+                                } else {
+                                    ("无效".to_string(), egui::Color32::from_rgb(200, 120, 120))
+                                };
+                                ui.label(egui::RichText::new(tag).size(9.0).color(tag_color));
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
