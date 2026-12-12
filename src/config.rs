@@ -120,3 +120,47 @@ fn write_to(path: &std::path::Path, cfg: &Config) -> anyhow::Result<()> {
     fs::rename(&tmp, path)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("gitwatch-{tag}-{}", std::process::id()));
+        let _ = fs::create_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn write_then_read_round_trips_and_leaves_no_tmp_file() {
+        let dir = tmp_dir("cfg");
+        let path = dir.join("config.json");
+        let cfg = Config {
+            next_id: 7,
+            settings: Settings {
+                interval_minutes: 42,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        write_to(&path, &cfg).expect("write");
+        assert!(
+            !dir.join("config.json.tmp").exists(),
+            "临时文件应当被 rename 掉，不能留在磁盘上"
+        );
+        let back = read_from(&path).expect("read");
+        assert_eq!(back.next_id, 7);
+        assert_eq!(back.settings.interval_minutes, 42);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_from_derives_next_id_when_it_is_zero() {
+        let dir = tmp_dir("cfg-id");
+        let path = dir.join("config.json");
+        fs::write(&path, r#"{"projects":[{"id":5,"name":"x"}],"next_id":0}"#).expect("seed");
+        let cfg = read_from(&path).expect("read");
+        assert_eq!(cfg.next_id, 6);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

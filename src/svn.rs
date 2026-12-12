@@ -33,11 +33,11 @@ fn show_item(cwd: Option<&PathBuf>, item: &str, target: Option<&str>, s: &Settin
 
 fn norm_date(raw: &str) -> String {
     // 2026-12-07T11:20:33.123456Z -> 2026-12-07 11:20
+    // 用 get(..16) 而不是切片：多字节字符正好压在第 16 字节上时切片会 panic
     let t = raw.trim();
-    if t.len() >= 16 {
-        t[..16].replace('T', " ")
-    } else {
-        t.to_string()
+    match t.get(..16) {
+        Some(head) => head.replace('T', " "),
+        None => t.to_string(),
     }
 }
 
@@ -195,5 +195,23 @@ pub fn version() -> String {
         format!("svn {}", out.stdout.trim())
     } else {
         String::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::norm_date;
+
+    #[test]
+    fn norm_date_trims_to_minutes_and_survives_multibyte() {
+        assert_eq!(norm_date("2026-12-07T11:20:33.123456Z"), "2026-12-07 11:20");
+        assert_eq!(norm_date(" 2026-12-07T11:20:33Z "), "2026-12-07 11:20");
+        assert_eq!(norm_date("2026-12-07"), "2026-12-07");
+        assert_eq!(norm_date(""), "");
+        // 21 个汉字 = 63 字节，第 16 字节落在字符中间：不能 panic，也不能切一半
+        assert_eq!(
+            norm_date("二〇二六年十二月七日十一点二十分"),
+            "二〇二六年十二月七日十一点二十分"
+        );
     }
 }

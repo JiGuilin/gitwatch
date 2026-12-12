@@ -2,6 +2,22 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本。
 
+## [未发布]
+
+### 修复
+
+- SVN 的日期格式化在多字节文本上会 panic：原来直接切 `[..16]`，第 16 个字节正好落在
+  汉字中间时越界崩溃；改用 `str::get(..16)`，切不了就原样返回
+
+### 优化
+
+- worker 的 check_all 从 191 行拆成 42 行：并发取号器（check_batch）、失败项目筛选
+  （failed_targets）、汇总与通知（finish_check）各自独立
+- 汇总逻辑不再用 8 元组按位置取值：换成 Target / Grouped 结构 + 纯函数 classify()，
+  顺手去掉那条 `#[allow(clippy::type_complexity)]`
+- 并发取号器的锁改成中毒可恢复，一次 panic 不再让整轮检查停摆
+- 补测试：classify 的三种分支、SVN 日期格式化（含多字节）、配置文件原子写与 next_id 推导
+
 ## [0.5.4] - 2026-12-08
 
 ### 新增
