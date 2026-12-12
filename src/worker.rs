@@ -1194,6 +1194,84 @@ pub fn stars_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
     ctx.request_repaint();
 }
 
+/// 给当前 HEAD 打备份 tag，打不上返回 None（重置照样继续）
+fn backup_tag(path: &std::path::Path, settings: &Settings, to: Duration) -> Option<String> {
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let tag = format!("gitwatch-backup-{stamp}");
+    let ok = git::run_git(
+        Some(path),
+        &git::git_args(settings, &["tag", "-f", tag.as_str(), "HEAD"]),
+        to,
+    )
+    .ok;
+    ok.then_some(tag)
+}
+
+/// 上游引用：优先 @{u}，取不到就用 origin/<当前分支>
+fn upstream_ref(
+    path: &std::path::Path,
+    settings: &Settings,
+    p: &Project,
+    to: Duration,
+) -> Option<String> {
+    let up = git::run_git(
+        Some(path),
+        &git::git_args(
+            settings,
+            &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+        ),
+        to,
+    );
+    if up.ok && !up.stdout.trim().is_empty() {
+        return Some(up.stdout.trim().to_string());
+    }
+    let branch = if p.branch.is_empty() {
+        git::current_branch(path, settings).unwrap_or_default()
+    } else {
+        p.branch.clone()
+    };
+    if branch.is_empty() {
+        None
+    } else {
+        Some(format!("origin/{branch}"))
+    }
+}
+
+/// 重置成功后要立刻复核一次，参数打成一包，免得函数签名太长
+struct Recheck<'a> {
+    p: &'a Project,
+    settings: &'a Settings,
+    saver: &'a Saver,
+}
+
+/// 重置收尾：记日志、清掉「检查中」、成功时立刻复核状态
+fn finish_reset(
+    store: &Store,
+    ctx: &egui::Context,
+    id: u64,
+    name: &str,
+    outcome: Result<String, String>,
+    recheck: Option<Recheck<'_>>,
+) {
+    {
+        let mut s = store.lock().unwrap();
+        match &outcome {
+            Ok(msg) => s.log(LogLevel::Ok, name, msg.clone()),
+            Err(e) => s.log(LogLevel::Error, name, format!("重置失败：{e}")),
+        }
+        s.busy = false;
+    }
+    mark_checking(store, id, false);
+    ctx.request_repaint();
+    if let Some(rc) = recheck {
+        // 重置完立刻复核，让列表状态跟上
+        let res = git::check_local(rc.p, rc.settings);
+        apply_result(store, id, &res);
+        (rc.saver)();
+        ctx.request_repaint();
+    }
+}
+
 /// 把本地硬重置到远端分支：先打一个备份 tag，再 fetch + reset --hard。
 /// 专门对付「已分叉」且本地提交都是上游旧历史的情况。
 pub fn reset_to_remote(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
@@ -1225,14 +1303,7 @@ pub fn reset_to_remote(store: &Store, ctx: &egui::Context, saver: &Saver, id: u6
     ctx.request_repaint();
 
     // 1) 先给当前 HEAD 打 tag，重置错了还能找回
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-    let tag = format!("gitwatch-backup-{stamp}");
-    let tagged = git::run_git(
-        Some(&path),
-        &git::git_args(&settings, &["tag", "-f", tag.as_str(), "HEAD"]),
-        to,
-    )
-    .ok;
+    let tag = backup_tag(&path, &settings, to);
 
     // 2) fetch 并确定上游引用
     let fetch = git::run_git(
@@ -1241,41 +1312,14 @@ pub fn reset_to_remote(store: &Store, ctx: &egui::Context, saver: &Saver, id: u6
         to,
     );
     if !fetch.ok {
-        mark_checking(store, id, false);
-        let mut s = store.lock().unwrap();
-        s.log(
-            LogLevel::Error,
-            &p.name,
-            format!(
-                "重置失败：fetch 出错 {}",
-                git::first_line(&fetch.combined())
-            ),
-        );
+        let err = format!("fetch 出错 {}", git::first_line(&fetch.combined()));
+        finish_reset(store, ctx, id, &p.name, Err(err), None);
         return;
     }
-    let up = git::run_git(
-        Some(&path),
-        &git::git_args(
-            &settings,
-            &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-        ),
-        to,
-    );
-    let target = if up.ok && !up.stdout.trim().is_empty() {
-        up.stdout.trim().to_string()
-    } else {
-        let b = if p.branch.is_empty() {
-            git::current_branch(&path, &settings).unwrap_or_default()
-        } else {
-            p.branch.clone()
-        };
-        if b.is_empty() {
-            mark_checking(store, id, false);
-            let mut s = store.lock().unwrap();
-            s.log(LogLevel::Error, &p.name, "重置失败：无法确定当前分支");
-            return;
-        }
-        format!("origin/{b}")
+    let Some(target) = upstream_ref(&path, &settings, &p, to) else {
+        let err = "无法确定当前分支".to_string();
+        finish_reset(store, ctx, id, &p.name, Err(err), None);
+        return;
     };
 
     // 3) 真正重置
@@ -1284,33 +1328,21 @@ pub fn reset_to_remote(store: &Store, ctx: &egui::Context, saver: &Saver, id: u6
         &git::git_args(&settings, &["reset", "--hard", target.as_str()]),
         to,
     );
-    let ok = reset.ok;
-    {
-        let mut s = store.lock().unwrap();
-        if ok {
-            let backup = if tagged {
-                format!("（旧 HEAD 已备份为 tag {tag}）")
-            } else {
-                String::new()
-            };
-            s.log(LogLevel::Ok, &p.name, format!("已重置到 {target}{backup}"));
-        } else {
-            s.log(
-                LogLevel::Error,
-                &p.name,
-                format!("重置失败：{}", git::first_line(&reset.combined())),
-            );
-        }
-        s.busy = false;
-    }
-    ctx.request_repaint();
-    if ok {
-        // 重置完立刻复核，让列表状态跟上
-        let res = git::check_local(&p, &settings);
-        apply_result(store, id, &res);
-        saver();
-        ctx.request_repaint();
-    }
+    let outcome = if reset.ok {
+        let backup = match &tag {
+            Some(t) => format!("（旧 HEAD 已备份为 tag {t}）"),
+            None => String::new(),
+        };
+        Ok(format!("已重置到 {target}{backup}"))
+    } else {
+        Err(git::first_line(&reset.combined()).to_string())
+    };
+    let recheck = reset.ok.then_some(Recheck {
+        p: &p,
+        settings: &settings,
+        saver,
+    });
+    finish_reset(store, ctx, id, &p.name, outcome, recheck);
 }
 
 /// 删除项目的本地工作副本（不可恢复）。不检查未提交改动（用户要求直接删），

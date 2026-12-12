@@ -19,6 +19,8 @@
 - 并发取号器抽成 parallel_for()，check_all 与「补齐 Star」共用同一份实现（顺带都免疫锁中毒）
 - stars_all 的目标筛选抽成 pick_star_targets()，配一条测试（刚查过 / 没值 / 非远端 三种情况）
 - update_one 的「更新被跳过」和「pull 结果落库」两段抽成 update_skipped / log_pull_outcome
+- reset_to_remote 从 119 行拆到 73 行：backup_tag / upstream_ref / finish_reset 各管一件事，
+  fetch 失败、分支不明、重置成功三条路径现在统一走同一个收尾（都会清掉「检查中」）
 - 补测试：classify 的三种分支、SVN 日期格式化（含多字节）、配置文件原子写与 next_id 推导
 
 ## [0.5.4] - 2026-12-08
