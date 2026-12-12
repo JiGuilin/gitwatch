@@ -16,6 +16,9 @@
 - 汇总逻辑不再用 8 元组按位置取值：换成 Target / Grouped 结构 + 纯函数 classify()，
   顺手去掉那条 `#[allow(clippy::type_complexity)]`
 - 并发取号器的锁改成中毒可恢复，一次 panic 不再让整轮检查停摆
+- 并发取号器抽成 parallel_for()，check_all 与「补齐 Star」共用同一份实现（顺带都免疫锁中毒）
+- stars_all 的目标筛选抽成 pick_star_targets()，配一条测试（刚查过 / 没值 / 非远端 三种情况）
+- update_one 的「更新被跳过」和「pull 结果落库」两段抽成 update_skipped / log_pull_outcome
 - 补测试：classify 的三种分支、SVN 日期格式化（含多字节）、配置文件原子写与 next_id 推导
 
 ## [0.5.4] - 2026-12-08

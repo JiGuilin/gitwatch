@@ -211,7 +211,30 @@ fn classify(list: &[Target]) -> Grouped {
     g
 }
 
-/// 并发跑一批检查：多个线程共享一个取号器
+/// 多线程分片跑一批活：共享一个取号器，锁中毒也不中断整批
+fn parallel_for<T: Sync>(items: &[T], workers: usize, f: impl Fn(&T) + Sync) {
+    let next = Mutex::new(0usize);
+    std::thread::scope(|scope| {
+        for _ in 0..workers.max(1) {
+            scope.spawn(|| loop {
+                let idx = {
+                    let mut i = next.lock().unwrap_or_else(|e| e.into_inner());
+                    if *i >= items.len() {
+                        None
+                    } else {
+                        let k = *i;
+                        *i += 1;
+                        Some(k)
+                    }
+                };
+                let Some(k) = idx else { break };
+                f(&items[k]);
+            });
+        }
+    });
+}
+
+/// 并发跑一批检查
 fn check_batch(
     store: &Store,
     ctx: &egui::Context,
@@ -219,30 +242,13 @@ fn check_batch(
     targets: &[Project],
     workers: usize,
 ) {
-    let next = Mutex::new(0usize);
-    std::thread::scope(|scope| {
-        for _ in 0..workers.max(1) {
-            scope.spawn(|| loop {
-                let item = {
-                    // 取号器中毒不该让整轮检查停下
-                    let mut i = next.lock().unwrap_or_else(|e| e.into_inner());
-                    if *i >= targets.len() {
-                        None
-                    } else {
-                        let p = targets[*i].clone();
-                        *i += 1;
-                        Some(p)
-                    }
-                };
-                let Some(p) = item else { break };
-                mark_checking(store, p.id, true);
-                ctx.request_repaint();
-                let res = check_one(settings, &p);
-                apply_result(store, p.id, &res);
-                mark_checking(store, p.id, false);
-                ctx.request_repaint();
-            });
-        }
+    parallel_for(targets, workers, |p| {
+        mark_checking(store, p.id, true);
+        ctx.request_repaint();
+        let res = check_one(settings, p);
+        apply_result(store, p.id, &res);
+        mark_checking(store, p.id, false);
+        ctx.request_repaint();
     });
 }
 
@@ -395,6 +401,53 @@ pub fn check_single(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) 
     ctx.request_repaint();
 }
 
+/// 更新被跳过（本地有未提交改动等）：记日志、必要时挂个提示，然后收尾
+fn update_skipped(
+    store: &Store,
+    ctx: &egui::Context,
+    id: u64,
+    name: &str,
+    is_error: bool,
+    why: &str,
+) {
+    let mut s = store.lock().unwrap();
+    let level = if is_error {
+        LogLevel::Error
+    } else {
+        LogLevel::Warn
+    };
+    s.log(level, name, why.to_string());
+    if !is_error {
+        if let Some(pp) = s.projects.iter_mut().find(|x| x.id == id) {
+            pp.last_error = format!("本地改动未提交：{why}");
+        }
+    }
+    s.busy = false;
+    drop(s);
+    mark_checking(store, id, false);
+    ctx.request_repaint();
+}
+
+/// pull 的结果落到项目上：成功记时间戳，失败记退出码和首行错误
+fn log_pull_outcome(s: &mut Shared, id: u64, name: &str, out: &git::GitOut, text: &str) {
+    if out.ok {
+        let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
+        if let Some(pp) = s.projects.iter_mut().find(|x| x.id == id) {
+            pp.last_update = stamp;
+        }
+        s.log(LogLevel::Ok, name, "更新完成");
+    } else {
+        s.log(
+            LogLevel::Error,
+            name,
+            format!("更新失败(退出码 {:?}): {}", out.code, git::first_line(text)),
+        );
+    }
+    if !text.trim().is_empty() {
+        s.log(LogLevel::Info, name, text.to_string());
+    }
+}
+
 pub fn update_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
     let (settings, p) = {
         let s = store.lock().unwrap();
@@ -431,22 +484,7 @@ pub fn update_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
         RepoKind::Git => git::pull_with_stash(&p, &settings),
     };
     if let Some((is_error, why)) = attempt.skipped {
-        let mut s = store.lock().unwrap();
-        let level = if is_error {
-            LogLevel::Error
-        } else {
-            LogLevel::Warn
-        };
-        s.log(level, &p.name, why.clone());
-        if !is_error {
-            if let Some(pp) = s.projects.iter_mut().find(|x| x.id == id) {
-                pp.last_error = format!("本地改动未提交：{why}");
-            }
-        }
-        s.busy = false;
-        drop(s);
-        mark_checking(store, id, false);
-        ctx.request_repaint();
+        update_skipped(store, ctx, id, &p.name, is_error, &why);
         return;
     }
     if attempt.stash_pop.is_some() {
@@ -462,33 +500,10 @@ pub fn update_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
     }
 
     let out = attempt.pull;
-    let ok = out.ok;
     let text = out.combined();
     {
         let mut s = store.lock().unwrap();
-        if ok {
-            let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
-            if let Some(pp) = s.projects.iter_mut().find(|x| x.id == id) {
-                pp.last_update = stamp;
-            }
-            s.log(LogLevel::Ok, &p.name, "更新完成");
-            if !text.trim().is_empty() {
-                s.log(LogLevel::Info, &p.name, text.clone());
-            }
-        } else {
-            s.log(
-                LogLevel::Error,
-                &p.name,
-                format!(
-                    "更新失败(退出码 {:?}): {}",
-                    out.code,
-                    git::first_line(&text)
-                ),
-            );
-            if !text.trim().is_empty() {
-                s.log(LogLevel::Info, &p.name, text);
-            }
-        }
+        log_pull_outcome(&mut s, id, &p.name, &out, &text);
         s.busy = false;
     }
     if let Some(pop) = attempt.stash_pop {
@@ -1082,11 +1097,8 @@ pub fn stars_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
 }
 
 /// 补齐所有项目的 Star 数：只查「还没有值」或「超过 6 小时」的
-pub fn stars_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
-    let all: Vec<Project> = {
-        let s = store.lock().unwrap();
-        s.projects.clone()
-    };
+/// 挑出需要补 Star 的项目：不支持查询的、刚查过的都算跳过
+fn pick_star_targets(all: &[Project]) -> (Vec<Project>, usize) {
     let mut todo: Vec<Project> = Vec::new();
     let mut skipped = 0usize;
     for p in all {
@@ -1098,8 +1110,17 @@ pub fn stars_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
             skipped += 1;
             continue;
         }
-        todo.push(p);
+        todo.push(p.clone());
     }
+    (todo, skipped)
+}
+
+pub fn stars_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
+    let all: Vec<Project> = {
+        let s = store.lock().unwrap();
+        s.projects.clone()
+    };
+    let (todo, skipped) = pick_star_targets(&all);
     if todo.is_empty() {
         let mut s = store.lock().unwrap();
         s.log(
@@ -1128,51 +1149,35 @@ pub fn stars_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
     let done = AtomicUsize::new(0);
     let ok_n = AtomicUsize::new(0);
     let fail_n = AtomicUsize::new(0);
-    let next = std::sync::Mutex::new(0usize);
     let settings = { store.lock().unwrap().settings.clone() };
     let workers = parallel_of(&settings).min(total.max(1));
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| loop {
-                let item = {
-                    let mut i = next.lock().unwrap();
-                    if *i >= todo.len() {
-                        None
-                    } else {
-                        let p = todo[*i].clone();
-                        *i += 1;
-                        Some(p)
+    parallel_for(&todo, workers, |p| {
+        let result = fetch_stars(p, &settings);
+        let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        {
+            let mut s = store.lock().unwrap();
+            match result {
+                Ok(n) => {
+                    ok_n.fetch_add(1, Ordering::Relaxed);
+                    if let Some(pp) = s.projects.iter_mut().find(|x| x.id == p.id) {
+                        pp.stars = n;
+                        pp.stars_at = stamp;
+                        pp.stars_failed_at.clear();
                     }
-                };
-                let Some(p) = item else { break };
-                let result = fetch_stars(&p, &settings);
-                let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-                {
-                    let mut s = store.lock().unwrap();
-                    match result {
-                        Ok(n) => {
-                            ok_n.fetch_add(1, Ordering::Relaxed);
-                            if let Some(pp) = s.projects.iter_mut().find(|x| x.id == p.id) {
-                                pp.stars = n;
-                                pp.stars_at = stamp;
-                                pp.stars_failed_at.clear();
-                            }
-                            s.log(LogLevel::Info, &p.name, format!("Star 数 {n}"));
-                        }
-                        Err(e) => {
-                            fail_n.fetch_add(1, Ordering::Relaxed);
-                            if let Some(pp) = s.projects.iter_mut().find(|x| x.id == p.id) {
-                                pp.stars_failed_at = stamp;
-                            }
-                            s.log(LogLevel::Warn, &p.name, format!("Star 数读取失败: {e}"));
-                        }
-                    }
-                    let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
-                    s.stars_progress = Some((finished, total));
+                    s.log(LogLevel::Info, &p.name, format!("Star 数 {n}"));
                 }
-                ctx.request_repaint();
-            });
+                Err(e) => {
+                    fail_n.fetch_add(1, Ordering::Relaxed);
+                    if let Some(pp) = s.projects.iter_mut().find(|x| x.id == p.id) {
+                        pp.stars_failed_at = stamp;
+                    }
+                    s.log(LogLevel::Warn, &p.name, format!("Star 数读取失败: {e}"));
+                }
+            }
+            let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
+            s.stars_progress = Some((finished, total));
         }
+        ctx.request_repaint();
     });
     let ok = ok_n.load(Ordering::Relaxed);
     let fail = fail_n.load(Ordering::Relaxed);
@@ -1583,6 +1588,29 @@ mod tests {
         assert_eq!(g.marks.len(), 2);
         assert_eq!(g.marks[0], (1, "abc".to_string(), String::new()));
         assert_eq!(g.marks[1], (3, String::new(), String::new()));
+    }
+
+    #[test]
+    fn pick_star_targets_skips_fresh_and_unsupported() {
+        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let mk = |url: &str, stars: u64, at: &str| Project {
+            url: url.into(),
+            stars,
+            stars_at: at.into(),
+            ..Default::default()
+        };
+        let list = vec![
+            // 刚查过：跳过
+            mk("https://github.com/a/b", 10, &now),
+            // 还没值：要查
+            mk("https://github.com/c/d", 0, ""),
+            // 不是远端地址：跳过
+            mk("D:\\local\\repo", 0, ""),
+        ];
+        let (todo, skipped) = pick_star_targets(&list);
+        assert_eq!(todo.len(), 1);
+        assert_eq!(todo[0].url, "https://github.com/c/d");
+        assert_eq!(skipped, 2);
     }
 
     #[test]
