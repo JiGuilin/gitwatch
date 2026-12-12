@@ -872,6 +872,49 @@ fn url_encode(s: &str) -> String {
     out
 }
 
+/// 官方 Bing 翻译（Azure Translator）：填了 key 走这条，稳且比免费的准
+const BING_API: &str =
+    "https://api.cognitive.microsofttranslator.com/translate?api-version=3.0&to=zh-Hans";
+
+fn fetch_bing(text: &str, s: &Settings) -> Result<serde_json::Value, String> {
+    let body = serde_json::json!([{ "Text": text }]).to_string();
+    let mut args: Vec<String> = vec![
+        "-sSL".into(),
+        "--max-time".into(),
+        "20".into(),
+        "-H".into(),
+        "Content-Type: application/json; charset=UTF-8".into(),
+        "-H".into(),
+        format!("Ocp-Apim-Subscription-Key: {}", s.translate_key.trim()),
+        "--data-binary".into(),
+        body,
+    ];
+    let proxy = s.curl_proxy.trim();
+    if !proxy.is_empty() {
+        args.push("--proxy".into());
+        args.push(proxy.to_string());
+    }
+    args.push(BING_API.into());
+    let out = git::run_cmd("curl", None, &args, Duration::from_secs(30));
+    if !out.ok {
+        return Err(brief(&out.combined()));
+    }
+    serde_json::from_str(out.stdout.trim()).map_err(|_| brief(&out.stdout))
+}
+
+/// Bing 返回 [{"translations":[{"text":"…","to":"zh-Hans"}]}]
+fn parse_bing(v: &serde_json::Value) -> Option<String> {
+    let t = v
+        .get(0)?
+        .get("translations")?
+        .get(0)?
+        .get("text")?
+        .as_str()?
+        .trim()
+        .to_string();
+    (!t.is_empty()).then_some(t)
+}
+
 /// gtx 返回的是 [[["译文","原文",…],…],…]，把每段译文拼起来
 fn parse_gtx(v: &serde_json::Value) -> Option<String> {
     let segs = v.get(0)?.as_array()?;
@@ -898,12 +941,18 @@ fn translate_one(store: &Store, ctx: &egui::Context, text: String) {
         let mut s = store.lock().unwrap();
         s.translating.insert(text.clone());
     }
-    let url = format!("{TRANSLATE_API}{}", url_encode(&text));
-    let result = fetch_json(&url, &settings).ok().and_then(|v| parse_gtx(&v));
+    let result = if settings.translate_key.trim().is_empty() {
+        let url = format!("{TRANSLATE_API}{}", url_encode(&text));
+        fetch_json(&url, &settings).ok().and_then(|v| parse_gtx(&v))
+    } else {
+        fetch_bing(&text, &settings)
+            .ok()
+            .and_then(|v| parse_bing(&v))
+    };
     {
         let mut s = store.lock().unwrap();
         s.translating.remove(&text);
-        let msg = result.unwrap_or_else(|| "翻译失败（检查设置里的 curl 代理）".to_string());
+        let msg = result.unwrap_or_else(|| "翻译失败（检查翻译密钥与 curl 代理）".to_string());
         s.translations.insert(text, msg);
     }
     ctx.request_repaint();
@@ -1726,6 +1775,14 @@ mod tests {
         assert_eq!(parse_gtx(&v).unwrap(), "修复 PCI 探测。");
         let empty: serde_json::Value = serde_json::from_str(r#"[[],null,"en"]"#).unwrap();
         assert!(parse_gtx(&empty).is_none());
+        // Bing 官方接口的形状
+        let bing: serde_json::Value =
+            serde_json::from_str(r#"[{"translations":[{"text":"修复 PCI 探测","to":"zh-Hans"}]}]"#)
+                .unwrap();
+        assert_eq!(parse_bing(&bing).unwrap(), "修复 PCI 探测");
+        let bing_err: serde_json::Value =
+            serde_json::from_str(r#"{"error":{"code":401001}}"#).unwrap();
+        assert!(parse_bing(&bing_err).is_none());
     }
 
     #[test]

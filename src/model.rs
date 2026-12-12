@@ -158,6 +158,8 @@ pub struct Settings {
     pub curl_proxy: String,
     /// 悬停翻译英文提交信息（走 Google 免费接口，需要能连外网或配 curl 代理）
     pub translate_logs: bool,
+    /// Bing（Azure Translator）密钥：填了就用官方接口，留空用谷歌免费接口
+    pub translate_key: String,
 
     // 外观 / 数据
     /// 界面缩放，1.0 = 原始大小
@@ -206,6 +208,7 @@ impl Default for Settings {
             github_token: String::new(),
             curl_proxy: String::new(),
             translate_logs: true,
+            translate_key: String::new(),
             zoom: 1.0,
             win_w: 0.0,
             win_h: 0.0,

@@ -2569,6 +2569,17 @@ impl App {
                 settings_hint(ui, "走谷歌免费接口，需要能连外网或配好 curl 代理");
             });
             ui.end_row();
+            ui.label("翻译密钥");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.draft.translate_key)
+                        .hint_text("留空则用谷歌免费接口")
+                        .password(true)
+                        .desired_width(240.0),
+                );
+                settings_hint(ui, "填 Bing（Azure Translator）密钥后改用官方接口");
+            });
+            ui.end_row();
             ui.label("日志上限");
             ui.horizontal(|ui| {
                 settings_slider_usize(ui, &mut self.draft.max_logs, 200..=20000, " 条");
@@ -2769,6 +2780,7 @@ impl App {
                 self.draft.log_autoscroll = d.log_autoscroll;
                 self.draft.max_logs = d.max_logs;
                 self.draft.translate_logs = d.translate_logs;
+                self.draft.translate_key = d.translate_key.clone();
                 install_fonts(ctx, &self.draft.font_path);
             }
         }
