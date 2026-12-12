@@ -2,7 +2,7 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本。
 
-## [未发布]
+## [0.5.5] - 2026-12-12
 
 ### 修复
 
