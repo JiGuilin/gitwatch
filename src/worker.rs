@@ -146,6 +146,122 @@ fn parallel_of(settings: &Settings) -> usize {
     n.clamp(1, 8)
 }
 
+/// 汇总时要用到的项目字段：原来是个 8 元组，全靠位置记忆
+struct Target {
+    id: u64,
+    name: String,
+    state: CheckState,
+    behind: i64,
+    remote_head: String,
+    last_error: String,
+    notified_head: String,
+    notified_error: String,
+}
+
+impl Target {
+    fn new(p: &Project) -> Self {
+        Self {
+            id: p.id,
+            name: p.name.clone(),
+            state: p.state,
+            behind: p.behind,
+            remote_head: p.remote_head.clone(),
+            last_error: p.last_error.clone(),
+            notified_head: p.notified_remote_head.clone(),
+            notified_error: p.notified_error.clone(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Grouped {
+    changed: Vec<(String, i64)>,
+    errors: Vec<String>,
+    notify: Vec<(String, i64)>,
+    marks: Vec<(u64, String, String)>,
+}
+
+/// 按状态分组：谁有更新、谁失败、谁要弹通知、哪些提醒标记要写回
+fn classify(list: &[Target]) -> Grouped {
+    let mut g = Grouped::default();
+    for t in list {
+        match t.state {
+            CheckState::Behind | CheckState::Diverged => {
+                let b = t.behind.max(1);
+                g.changed.push((t.name.clone(), b));
+                if t.notified_head != t.remote_head {
+                    g.notify.push((t.name.clone(), b));
+                    g.marks.push((t.id, t.remote_head.clone(), String::new()));
+                }
+            }
+            CheckState::Error => {
+                g.errors.push(t.name.clone());
+                if t.notified_error != t.last_error {
+                    g.notify.push((t.name.clone(), 0));
+                    g.marks.push((t.id, String::new(), t.last_error.clone()));
+                }
+            }
+            _ => {
+                if !t.notified_head.is_empty() || !t.notified_error.is_empty() {
+                    g.marks.push((t.id, String::new(), String::new()));
+                }
+            }
+        }
+    }
+    g
+}
+
+/// 并发跑一批检查：多个线程共享一个取号器
+fn check_batch(
+    store: &Store,
+    ctx: &egui::Context,
+    settings: &Settings,
+    targets: &[Project],
+    workers: usize,
+) {
+    let next = Mutex::new(0usize);
+    std::thread::scope(|scope| {
+        for _ in 0..workers.max(1) {
+            scope.spawn(|| loop {
+                let item = {
+                    // 取号器中毒不该让整轮检查停下
+                    let mut i = next.lock().unwrap_or_else(|e| e.into_inner());
+                    if *i >= targets.len() {
+                        None
+                    } else {
+                        let p = targets[*i].clone();
+                        *i += 1;
+                        Some(p)
+                    }
+                };
+                let Some(p) = item else { break };
+                mark_checking(store, p.id, true);
+                ctx.request_repaint();
+                let res = check_one(settings, &p);
+                apply_result(store, p.id, &res);
+                mark_checking(store, p.id, false);
+                ctx.request_repaint();
+            });
+        }
+    });
+}
+
+/// 这一轮里检查失败的项目
+fn failed_targets(store: &Store, targets: &[Project]) -> Vec<Project> {
+    let s = store.lock().unwrap();
+    targets
+        .iter()
+        .filter(|p| {
+            s.projects
+                .iter()
+                .find(|x| x.id == p.id)
+                .map(|x| x.state == CheckState::Error)
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect()
+}
+
 pub fn check_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
     let (settings, projects) = {
         let s = store.lock().unwrap();
@@ -165,47 +281,10 @@ pub fn check_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
     }
     ctx.request_repaint();
 
-    // 并发检查：多个线程共享一个取号器
-    let next = std::sync::Mutex::new(0usize);
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| loop {
-                let item = {
-                    let mut i = next.lock().unwrap();
-                    if *i >= targets.len() {
-                        None
-                    } else {
-                        let p = targets[*i].clone();
-                        *i += 1;
-                        Some(p)
-                    }
-                };
-                let Some(p) = item else { break };
-                mark_checking(store, p.id, true);
-                ctx.request_repaint();
-                let res = check_one(&settings, &p);
-                apply_result(store, p.id, &res);
-                mark_checking(store, p.id, false);
-                ctx.request_repaint();
-            });
-        }
-    });
+    check_batch(store, ctx, &settings, &targets, workers);
 
     // 只有部分项目失败时（多半是网络抖动）各重试一次；整体失败就不重试，省得等双倍超时
-    let failed: Vec<Project> = {
-        let s = store.lock().unwrap();
-        targets
-            .iter()
-            .filter(|p| {
-                s.projects
-                    .iter()
-                    .find(|x| x.id == p.id)
-                    .map(|x| x.state == CheckState::Error)
-                    .unwrap_or(false)
-            })
-            .cloned()
-            .collect()
-    };
+    let failed = failed_targets(store, &targets);
     if !failed.is_empty() && failed.len() < targets.len() {
         {
             let mut s = store.lock().unwrap();
@@ -217,67 +296,30 @@ pub fn check_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
         }
         ctx.request_repaint();
         std::thread::sleep(Duration::from_secs(3));
-        for p in failed {
-            mark_checking(store, p.id, true);
-            ctx.request_repaint();
-            let res = check_one(&settings, &p);
-            apply_result(store, p.id, &res);
-            mark_checking(store, p.id, false);
-            ctx.request_repaint();
-        }
+        check_batch(store, ctx, &settings, &failed, 1);
     }
 
-    // 汇总 + 通知去重：远程 HEAD（或错误文本）没变过就不再弹
+    finish_check(store, ctx, &settings, total);
+    saver();
+}
+
+/// 汇总：写回提醒标记、记日志、攒 toast（通知去重：HEAD 或错误文本没变就不弹）
+fn finish_check(store: &Store, ctx: &egui::Context, settings: &Settings, total: usize) {
     let mut s = store.lock().unwrap();
     s.busy = false;
     s.last_check_at = Some(Instant::now());
-    #[allow(clippy::type_complexity)]
-    let snap: Vec<(u64, String, CheckState, i64, String, String, String, String)> = s
+    let list: Vec<Target> = s
         .projects
         .iter()
         .filter(|p| p.enabled)
-        .map(|p| {
-            (
-                p.id,
-                p.name.clone(),
-                p.state,
-                p.behind,
-                p.remote_head.clone(),
-                p.last_error.clone(),
-                p.notified_remote_head.clone(),
-                p.notified_error.clone(),
-            )
-        })
+        .map(Target::new)
         .collect();
-
-    let mut changed: Vec<(String, i64)> = Vec::new();
-    let mut errors: Vec<String> = Vec::new();
-    let mut notify: Vec<(String, i64)> = Vec::new();
-    let mut marks: Vec<(u64, String, String)> = Vec::new();
-    for (id, name, state, behind, remote_head, last_error, notified_head, notified_error) in snap {
-        match state {
-            CheckState::Behind | CheckState::Diverged => {
-                let b = behind.max(1);
-                changed.push((name.clone(), b));
-                if notified_head != remote_head {
-                    notify.push((name.clone(), b));
-                    marks.push((id, remote_head.clone(), String::new()));
-                }
-            }
-            CheckState::Error => {
-                errors.push(name.clone());
-                if notified_error != last_error {
-                    notify.push((name.clone(), 0));
-                    marks.push((id, String::new(), last_error.clone()));
-                }
-            }
-            _ => {
-                if !notified_head.is_empty() || !notified_error.is_empty() {
-                    marks.push((id, String::new(), String::new()));
-                }
-            }
-        }
-    }
+    let Grouped {
+        changed,
+        errors,
+        notify,
+        marks,
+    } = classify(&list);
     let deduped = notify.len();
     for (id, head, err) in marks {
         if let Some(p) = s.projects.iter_mut().find(|p| p.id == id) {
@@ -333,7 +375,6 @@ pub fn check_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
         });
     }
     drop(s);
-    saver();
     ctx.request_repaint();
 }
 
@@ -1513,6 +1554,35 @@ mod tests {
         assert_eq!(list[0].size, 16_000_000);
         assert!(list[0].url.ends_with("gitwatch.exe"));
         assert_eq!(list[1].url, "https://x/z");
+    }
+
+    #[test]
+    fn classify_groups_states_and_skips_repeat_notifications() {
+        let mk = |id: u64, state: CheckState, behind: i64, head: &str, notified: &str| Target {
+            id,
+            name: format!("p{id}"),
+            state,
+            behind,
+            remote_head: head.into(),
+            last_error: String::new(),
+            notified_head: notified.into(),
+            notified_error: String::new(),
+        };
+        let list = vec![
+            // 新落后：算有更新，也要提醒
+            mk(1, CheckState::Behind, 3, "abc", ""),
+            // 已经提醒过同一个 HEAD：不重复弹
+            mk(2, CheckState::Behind, 2, "def", "def"),
+            // 恢复正常：把提醒标记清掉
+            mk(3, CheckState::UpToDate, 0, "ghi", "ghi"),
+        ];
+        let g = classify(&list);
+        assert_eq!(g.changed.len(), 2);
+        assert_eq!(g.errors.len(), 0);
+        assert_eq!(g.notify, vec![("p1".to_string(), 3)]);
+        assert_eq!(g.marks.len(), 2);
+        assert_eq!(g.marks[0], (1, "abc".to_string(), String::new()));
+        assert_eq!(g.marks[1], (3, String::new(), String::new()));
     }
 
     #[test]
