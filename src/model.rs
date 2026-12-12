@@ -276,8 +276,8 @@ pub struct Project {
     /// 仅运行时使用：本地副本是否可用（UI 每帧要读，不能每次 stat 磁盘）
     #[serde(skip)]
     pub local_ok: bool,
-    /// 仅运行时使用：上次 Star 读取失败的时间，用于 5 分钟短冷却
-    #[serde(skip)]
+    /// 上次 Star 读取失败的时间：落盘保存，重启后不会立刻再撞限额
+    #[serde(default)]
     pub stars_failed_at: String,
     /// 仅运行时使用：未提交改动的文件数（0 = 没有或没查）
     #[serde(skip)]

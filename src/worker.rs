@@ -1013,8 +1013,11 @@ fn stars_cooled_down(ts: &str) -> bool {
         >= 6
 }
 
-/// 上次读取失败是否还在 5 分钟短冷却内（只在内存里，不落盘，不影响手动批量补齐）
-fn stars_failed_recently(ts: &str) -> bool {
+/// 批量补齐时失败后的冷却：GitHub 限额按小时重置，30 分钟内不再碰这批项目
+const STAR_FAIL_COOLDOWN_MIN: i64 = 30;
+
+/// 上次失败距今是否还在冷却内（minutes 由调用方决定：批量 30 分钟，手动 1 分钟）
+fn stars_failed_within(ts: &str, minutes: i64) -> bool {
     let Ok(t) = chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%d %H:%M:%S") else {
         return false;
     };
@@ -1022,7 +1025,7 @@ fn stars_failed_recently(ts: &str) -> bool {
         .naive_local()
         .signed_duration_since(t)
         .num_minutes()
-        < 5
+        < minutes
 }
 
 fn brief(s: &str) -> String {
@@ -1063,7 +1066,10 @@ pub fn stars_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
     if !p.stars_at.is_empty() && !stars_cooled_down(&p.stars_at) {
         return;
     }
-    if stars_failed_recently(&p.stars_failed_at) {
+    // 手动刷新只挡 1 分钟，避免连点；批量才用长冷却
+    if stars_failed_within(&p.stars_failed_at, 1) {
+        let mut s = store.lock().unwrap();
+        s.log(LogLevel::Info, &p.name, "Star 刚读取失败过，稍后再试");
         return;
     }
     let result = fetch_stars(&p, &settings);
@@ -1110,6 +1116,11 @@ fn pick_star_targets(all: &[Project]) -> (Vec<Project>, usize) {
             skipped += 1;
             continue;
         }
+        // 失败过的先等冷却，别点一次就把整批再撞一遍限额
+        if stars_failed_within(&p.stars_failed_at, STAR_FAIL_COOLDOWN_MIN) {
+            skipped += 1;
+            continue;
+        }
         todo.push(p.clone());
     }
     (todo, skipped)
@@ -1126,7 +1137,7 @@ pub fn stars_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
         s.log(
             LogLevel::Info,
             "Star",
-            format!("无需补齐：{skipped} 个项目都不支持查询或刚查过"),
+            format!("无需补齐：{skipped} 个项目不支持查询、刚查过或刚失败过"),
         );
         return;
     }
@@ -1625,24 +1636,38 @@ mod tests {
     #[test]
     fn pick_star_targets_skips_fresh_and_unsupported() {
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        let mk = |url: &str, stars: u64, at: &str| Project {
+        let mk = |url: &str, stars: u64, at: &str, failed: &str| Project {
             url: url.into(),
             stars,
             stars_at: at.into(),
+            stars_failed_at: failed.into(),
             ..Default::default()
         };
         let list = vec![
             // 刚查过：跳过
-            mk("https://github.com/a/b", 10, &now),
+            mk("https://github.com/a/b", 10, &now, ""),
             // 还没值：要查
-            mk("https://github.com/c/d", 0, ""),
+            mk("https://github.com/c/d", 0, "", ""),
             // 不是远端地址：跳过
-            mk("D:\\local\\repo", 0, ""),
+            mk("D:\\local\\repo", 0, "", ""),
+            // 刚失败过：冷却期内跳过，别反复撞限额
+            mk("https://github.com/e/f", 0, "", &now),
         ];
         let (todo, skipped) = pick_star_targets(&list);
         assert_eq!(todo.len(), 1);
         assert_eq!(todo[0].url, "https://github.com/c/d");
-        assert_eq!(skipped, 2);
+        assert_eq!(skipped, 3);
+    }
+
+    #[test]
+    fn star_failure_cooldown_scales_with_window() {
+        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        assert!(stars_failed_within(&now, STAR_FAIL_COOLDOWN_MIN));
+        assert!(!stars_failed_within("", STAR_FAIL_COOLDOWN_MIN));
+        assert!(!stars_failed_within(
+            "2020-01-01 00:00:00",
+            STAR_FAIL_COOLDOWN_MIN
+        ));
     }
 
     #[test]
