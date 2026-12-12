@@ -156,6 +156,8 @@ pub struct Settings {
     pub github_token: String,
     /// curl 用的代理（Star / 版本列表走 curl，不认 git 的代理设置）
     pub curl_proxy: String,
+    /// 悬停翻译英文提交信息（走 Google 免费接口，需要能连外网或配 curl 代理）
+    pub translate_logs: bool,
 
     // 外观 / 数据
     /// 界面缩放，1.0 = 原始大小
@@ -203,6 +205,7 @@ impl Default for Settings {
             mirror_prefix: String::new(),
             github_token: String::new(),
             curl_proxy: String::new(),
+            translate_logs: true,
             zoom: 1.0,
             win_w: 0.0,
             win_h: 0.0,
@@ -417,6 +420,10 @@ pub struct Shared {
     pub releases: Vec<ReleaseInfo>,
     /// 每写一条日志加一：日志环形缓冲满员后长度不再变化，界面靠它判断要不要重建快照
     pub logs_seq: u64,
+    /// 提交信息的译文缓存（原文 -> 中文）
+    pub translations: std::collections::HashMap<String, String>,
+    /// 正在翻译的原文，避免同一句并发请求
+    pub translating: std::collections::HashSet<String>,
 }
 
 impl Shared {

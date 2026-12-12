@@ -280,6 +280,8 @@ fn headless_check() -> anyhow::Result<()> {
         last_check_at: None,
         stars_progress: None,
         logs_seq: 0,
+        translations: Default::default(),
+        translating: Default::default(),
         releases: Vec::new(),
     };
     let mut changed = 0;

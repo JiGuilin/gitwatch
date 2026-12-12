@@ -19,6 +19,7 @@ pub enum Cmd {
     LoadReleases,
     LoadProjectReleases(u64),
     LoadLog(u64),
+    Translate(String),
     Reschedule,
     Shutdown,
 }
@@ -854,6 +855,60 @@ fn curl_args(url: &str, s: &Settings) -> Vec<String> {
     v
 }
 
+/// 谷歌翻译的免费接口，不需要 key；国内要能连上或配好 curl 代理
+const TRANSLATE_API: &str =
+    "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=zh-CN&dt=t&q=";
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// gtx 返回的是 [[["译文","原文",…],…],…]，把每段译文拼起来
+fn parse_gtx(v: &serde_json::Value) -> Option<String> {
+    let segs = v.get(0)?.as_array()?;
+    let mut out = String::new();
+    for s in segs {
+        if let Some(t) = s.get(0).and_then(|x| x.as_str()) {
+            out.push_str(t);
+        }
+    }
+    let out = out.trim().to_string();
+    (!out.is_empty()).then_some(out)
+}
+
+/// 翻译一句提交信息，结果进缓存；失败也缓存一条提示，避免反复请求
+fn translate_one(store: &Store, ctx: &egui::Context, text: String) {
+    let settings = {
+        let s = store.lock().unwrap();
+        if s.translations.contains_key(&text) || s.translating.contains(&text) {
+            return;
+        }
+        s.settings.clone()
+    };
+    {
+        let mut s = store.lock().unwrap();
+        s.translating.insert(text.clone());
+    }
+    let url = format!("{TRANSLATE_API}{}", url_encode(&text));
+    let result = fetch_json(&url, &settings).ok().and_then(|v| parse_gtx(&v));
+    {
+        let mut s = store.lock().unwrap();
+        s.translating.remove(&text);
+        let msg = result.unwrap_or_else(|| "翻译失败（检查设置里的 curl 代理）".to_string());
+        s.translations.insert(text, msg);
+    }
+    ctx.request_repaint();
+}
+
 fn fetch_json(url: &str, s: &Settings) -> Result<serde_json::Value, String> {
     let args = curl_args(url, s);
     let out = git::run_cmd("curl", None, &args, Duration::from_secs(25));
@@ -1457,6 +1512,7 @@ pub fn spawn(store: Store, ctx: egui::Context, saver: Saver) -> mpsc::Sender<Cmd
                 Ok(Cmd::LoadReleases) => load_releases(&store, &ctx),
                 Ok(Cmd::LoadProjectReleases(id)) => load_project_releases(&store, &ctx, id),
                 Ok(Cmd::LoadLog(id)) => load_log(&store, &ctx, id),
+                Ok(Cmd::Translate(text)) => translate_one(&store, &ctx, text),
                 Ok(Cmd::Reschedule) => {
                     deadline = next_deadline(&store);
                 }
@@ -1657,6 +1713,19 @@ mod tests {
         assert_eq!(todo.len(), 1);
         assert_eq!(todo[0].url, "https://github.com/c/d");
         assert_eq!(skipped, 3);
+    }
+
+    #[test]
+    fn url_encode_and_gtx_parse() {
+        assert_eq!(url_encode("a b"), "a%20b");
+        assert_eq!(url_encode("修复"), "%E4%BF%AE%E5%A4%8D");
+        let v: serde_json::Value = serde_json::from_str(
+            r#"[[["修复 PCI 探测","Fix PCI probe",null,null,10],["。","."]],null,"en"]"#,
+        )
+        .unwrap();
+        assert_eq!(parse_gtx(&v).unwrap(), "修复 PCI 探测。");
+        let empty: serde_json::Value = serde_json::from_str(r#"[[],null,"en"]"#).unwrap();
+        assert!(parse_gtx(&empty).is_none());
     }
 
     #[test]

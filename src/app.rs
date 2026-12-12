@@ -246,6 +246,8 @@ impl App {
             last_check_at: None,
             stars_progress: None,
             logs_seq: 0,
+            translations: Default::default(),
+            translating: Default::default(),
             releases: Vec::new(),
         }));
         let store_for_save = shared.clone();
@@ -1833,13 +1835,33 @@ impl eframe::App for App {
                                             .color(egui::Color32::from_gray(130)),
                                     );
                                 } else {
+                                    let tr = if self.draft.translate_logs {
+                                        self.shared.lock().unwrap().translations.clone()
+                                    } else {
+                                        Default::default()
+                                    };
                                     for line in p.recent_log.iter() {
-                                        ui.label(
+                                        let resp = ui.label(
                                             egui::RichText::new(line)
                                                 .monospace()
                                                 .size(11.0)
                                                 .color(egui::Color32::from_gray(200)),
                                         );
+                                        if !self.draft.translate_logs {
+                                            continue;
+                                        }
+                                        match tr.get(line) {
+                                            Some(t) => {
+                                                let _ = resp.on_hover_text(t.clone());
+                                            }
+                                            None => {
+                                                if resp.hovered() {
+                                                    let _ =
+                                                        self.tx.send(Cmd::Translate(line.clone()));
+                                                }
+                                                let _ = resp.on_hover_text("悬停后自动翻译成中文");
+                                            }
+                                        }
                                     }
                                 }
                             });
@@ -2541,6 +2563,12 @@ impl App {
             ui.label("日志自动滚动");
             ui.checkbox(&mut self.draft.log_autoscroll, "日志面板始终显示最新记录");
             ui.end_row();
+            ui.label("提交信息翻译");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.draft.translate_logs, "鼠标悬停时翻译英文提交信息");
+                settings_hint(ui, "走谷歌免费接口，需要能连外网或配好 curl 代理");
+            });
+            ui.end_row();
             ui.label("日志上限");
             ui.horizontal(|ui| {
                 settings_slider_usize(ui, &mut self.draft.max_logs, 200..=20000, " 条");
@@ -2740,6 +2768,7 @@ impl App {
                 self.draft.font_path = d.font_path;
                 self.draft.log_autoscroll = d.log_autoscroll;
                 self.draft.max_logs = d.max_logs;
+                self.draft.translate_logs = d.translate_logs;
                 install_fonts(ctx, &self.draft.font_path);
             }
         }
