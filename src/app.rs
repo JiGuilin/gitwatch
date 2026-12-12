@@ -1835,11 +1835,8 @@ impl eframe::App for App {
                                             .color(egui::Color32::from_gray(130)),
                                     );
                                 } else {
-                                    let tr = if self.draft.translate_logs {
-                                        self.shared.lock().unwrap().translations.clone()
-                                    } else {
-                                        Default::default()
-                                    };
+                                    // 只看不 clone：每帧都克隆一次译文表会白白分配
+                                    let tr = self.shared.lock().unwrap();
                                     for line in p.recent_log.iter() {
                                         let resp = ui.label(
                                             egui::RichText::new(line)
@@ -1850,7 +1847,7 @@ impl eframe::App for App {
                                         if !self.draft.translate_logs {
                                             continue;
                                         }
-                                        match tr.get(line) {
+                                        match tr.translations.get(line) {
                                             Some(t) => {
                                                 let _ = resp.on_hover_text(t.clone());
                                             }
