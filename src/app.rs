@@ -579,6 +579,46 @@ impl App {
     }
 
     /// 列表可见性：关键字 + 类型 + 状态。点击时的范围选择也走这套规则
+    /// 筛选项文字：标签保持正常字号，数量用更小、更淡的字贴在后面
+    /// 返回 LayoutJob 是为了让同一段文字里出现两种字号，普通 RichText 做不到。
+    fn filter_tab_text(
+        ui: &egui::Ui,
+        label: &str,
+        count: usize,
+        selected: bool,
+    ) -> egui::WidgetText {
+        let mut job = egui::text::LayoutJob::default();
+        let text_color = if selected {
+            ui.visuals().strong_text_color()
+        } else {
+            ui.visuals().text_color()
+        };
+        let count_color = if selected {
+            text_color.gamma_multiply(0.8)
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        egui::RichText::new(format!("{label} "))
+            .size(14.0)
+            .color(text_color)
+            .append_to(
+                &mut job,
+                ui.style(),
+                egui::FontSelection::Default,
+                egui::Align::Center,
+            );
+        egui::RichText::new(count.to_string())
+            .size(10.0)
+            .color(count_color)
+            .append_to(
+                &mut job,
+                ui.style(),
+                egui::FontSelection::Default,
+                egui::Align::Center,
+            );
+        job.into()
+    }
+
     /// 顶部那一条：添加 / 立即检查 / 全部更新 / 状态 / 设置
     fn top_bar(
         &mut self,
@@ -1060,10 +1100,26 @@ impl eframe::App for App {
                     }
                 });
                 ui.add_space(2.0);
+                let total_projects = projects.len();
+                let local_projects = projects.iter().filter(|p| p.local_ok).count();
+                let url_projects = total_projects - local_projects;
+                let active_kind = self.kind_filter;
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.kind_filter, 0, "全部");
-                    ui.selectable_value(&mut self.kind_filter, 1, "本地");
-                    ui.selectable_value(&mut self.kind_filter, 2, "URL");
+                    ui.selectable_value(
+                        &mut self.kind_filter,
+                        0,
+                        Self::filter_tab_text(ui, "全部", total_projects, active_kind == 0),
+                    );
+                    ui.selectable_value(
+                        &mut self.kind_filter,
+                        1,
+                        Self::filter_tab_text(ui, "本地", local_projects, active_kind == 1),
+                    );
+                    ui.selectable_value(
+                        &mut self.kind_filter,
+                        2,
+                        Self::filter_tab_text(ui, "URL", url_projects, active_kind == 2),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let arrow = if self.draft.sort_desc { "↓" } else { "↑" };
                         // 和左边的排序下拉同高：用普通按钮，别用 small_button
