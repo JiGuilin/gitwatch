@@ -609,7 +609,9 @@ impl App {
             let update_count = projects
                 .iter()
                 .filter(|p| {
-                    p.enabled && matches!(p.state, CheckState::Behind | CheckState::Diverged)
+                    p.enabled
+                        && p.local_ok
+                        && matches!(p.state, CheckState::Behind | CheckState::Diverged)
                 })
                 .count();
             if ui
@@ -620,7 +622,9 @@ impl App {
                 .clicked()
             {
                 for p in projects.iter().filter(|p| {
-                    p.enabled && matches!(p.state, CheckState::Behind | CheckState::Diverged)
+                    p.enabled
+                        && p.local_ok
+                        && matches!(p.state, CheckState::Behind | CheckState::Diverged)
                 }) {
                     let _ = self.tx.send(Cmd::Update(p.id));
                 }

@@ -461,7 +461,12 @@ pub fn update_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
 
     let has_local = p.has_local();
     if !has_local {
-        clone_one(store, ctx, saver, id);
+        let mut s = store.lock().unwrap();
+        s.log(
+            LogLevel::Warn,
+            &p.name,
+            "没有本地工作副本，URL 跟踪项目只检查远程，不自动克隆；需要时请用“克隆到本地”",
+        );
         return;
     }
 
