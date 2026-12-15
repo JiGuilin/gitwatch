@@ -7,6 +7,7 @@ mod git;
 mod icon;
 mod logging;
 mod model;
+mod probe;
 mod svn;
 mod tray;
 mod worker;

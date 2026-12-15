@@ -221,7 +221,7 @@ impl Default for Settings {
             repos_dir: String::new(),
             auto_clone_on_add: false,
             scan_depth: 3,
-            check_parallelism: 4,
+            check_parallelism: 8,
             sort_mode: 0,
             sort_desc: true,
         }

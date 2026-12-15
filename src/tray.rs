@@ -1,7 +1,14 @@
 #[cfg(windows)]
 mod imp {
+    use std::sync::{Mutex, OnceLock};
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+
+    static EVENT_QUEUE: OnceLock<Mutex<Vec<Action>>> = OnceLock::new();
+
+    fn queue() -> &'static Mutex<Vec<Action>> {
+        EVENT_QUEUE.get_or_init(|| Mutex::new(Vec::new()))
+    }
 
     pub const ID_SHOW: &str = "show";
     pub const ID_JUMP: &str = "jump";
@@ -111,18 +118,27 @@ mod imp {
         }
     }
 
-    pub fn poll() -> Vec<Action> {
-        let mut out = Vec::new();
-        while let Ok(ev) = MenuEvent::receiver().try_recv() {
-            match ev.id.0.as_str() {
-                ID_SHOW => out.push(Action::Show),
-                ID_JUMP => out.push(Action::JumpToDirty),
-                ID_CHECK => out.push(Action::CheckNow),
-                ID_QUIT => out.push(Action::Quit),
-                _ => {}
+    pub fn install_waker(ctx: egui::Context) {
+        std::thread::spawn(move || {
+            let rx = MenuEvent::receiver();
+            while let Ok(ev) = rx.recv() {
+                let action = match ev.id.0.as_str() {
+                    ID_SHOW => Some(Action::Show),
+                    ID_JUMP => Some(Action::JumpToDirty),
+                    ID_CHECK => Some(Action::CheckNow),
+                    ID_QUIT => Some(Action::Quit),
+                    _ => None,
+                };
+                if let Some(action) = action {
+                    queue().lock().unwrap().push(action);
+                    ctx.request_repaint();
+                }
             }
-        }
-        out
+        });
+    }
+
+    pub fn poll() -> Vec<Action> {
+        std::mem::take(&mut *queue().lock().unwrap())
     }
 }
 
@@ -145,6 +161,7 @@ mod imp {
     pub fn poll() -> Vec<Action> {
         Vec::new()
     }
+    pub fn install_waker(_ctx: egui::Context) {}
 }
 
-pub use imp::{poll, Action, Tray};
+pub use imp::{install_waker, poll, Action, Tray};

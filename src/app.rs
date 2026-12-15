@@ -266,6 +266,7 @@ impl App {
         let tx = worker::spawn(shared.clone(), cc.egui_ctx.clone(), saver);
 
         let tray = crate::tray::Tray::new();
+        crate::tray::install_waker(cc.egui_ctx.clone());
         let registry_autostart = crate::autostart::registry_state();
 
         // 单实例：第二个进程通过本地端口通知本进程把窗口唤到前台
@@ -974,9 +975,14 @@ impl App {
             }
         }
 
-        // 托盘常驻的空闲态没必要每秒刷 2.5 次；检查中才需要快点走进度
+        // 事件驱动：空闲/隐藏时不定期重绘；托盘菜单线程、检查线程和
+        // 单实例监听线程都会在有事时主动唤醒界面。
         let busy_now = { self.shared.lock().unwrap().busy };
-        ctx.request_repaint_after(Duration::from_millis(if busy_now { 400 } else { 1000 }));
+        if busy_now {
+            ctx.request_repaint_after(Duration::from_millis(400));
+        } else if self.toast.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
     }
 }
 
@@ -2384,8 +2390,8 @@ impl App {
             ui.end_row();
             ui.label("并发数");
             ui.horizontal(|ui| {
-                settings_slider_u32(ui, &mut self.draft.check_parallelism, 0..=8, " 个");
-                settings_hint(ui, "0 = 按 CPU 核数自动");
+            settings_slider_u32(ui, &mut self.draft.check_parallelism, 0..=32, " 个");
+            settings_hint(ui, "0 = 按 CPU 核数自动（最多 32）");
             });
             ui.end_row();
             ui.label("启动时检查");

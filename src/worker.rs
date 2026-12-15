@@ -135,6 +135,21 @@ fn check_one(settings: &Settings, p: &Project) -> CheckResult {
     }
 }
 
+/// 探测成功时优先走无网络开销的快速路径；任何需要 fetch/状态刷新或
+/// 无法确认的情况返回 None，由调用方回退完整检查。
+fn check_with_probe(settings: &Settings, p: &Project, remote_head: &str) -> Option<CheckResult> {
+    if p.kind != RepoKind::Git || p.branch.trim().is_empty() {
+        return None;
+    }
+    if p.has_local() {
+        git::check_local_unchanged(p, settings, remote_head)
+    } else if !p.url.trim().is_empty() {
+        Some(git::check_remote_with_head(p, remote_head))
+    } else {
+        None
+    }
+}
+
 fn parallel_of(settings: &Settings) -> usize {
     let n = settings.check_parallelism as usize;
     let n = if n == 0 {
@@ -144,7 +159,7 @@ fn parallel_of(settings: &Settings) -> usize {
     } else {
         n
     };
-    n.clamp(1, 8)
+    n.clamp(1, 32)
 }
 
 /// 汇总时要用到的项目字段：原来是个 8 元组，全靠位置记忆
@@ -242,11 +257,15 @@ fn check_batch(
     settings: &Settings,
     targets: &[Project],
     workers: usize,
+    probes: Option<&std::collections::HashMap<u64, String>>,
 ) {
     parallel_for(targets, workers, |p| {
         mark_checking(store, p.id, true);
         ctx.request_repaint();
-        let res = check_one(settings, p);
+        let res = probes
+            .and_then(|m| m.get(&p.id))
+            .and_then(|head| check_with_probe(settings, p, head))
+            .unwrap_or_else(|| check_one(settings, p));
         apply_result(store, p.id, &res);
         mark_checking(store, p.id, false);
         ctx.request_repaint();
@@ -269,6 +288,25 @@ fn failed_targets(store: &Store, targets: &[Project]) -> Vec<Project> {
         .collect()
 }
 
+/// 配置类/仓库缺失类错误重试也不会成功，不参与本轮网络重试。
+fn is_retryable_error(msg: &str) -> bool {
+    let m = msg.to_lowercase();
+    const PERMANENT: &[&str] = &[
+        "does not appear to be a git repository",
+        "not a git repository",
+        "不是 git 仓库",
+        "不是 svn 工作副本",
+        "远程跟踪分支",
+        "找不到分支",
+        "无法确定当前分支",
+        "无法确定 svn 地址",
+        "没有本地工作副本",
+        "没有远程地址",
+        "缺少仓库地址",
+    ];
+    !PERMANENT.iter().any(|p| m.contains(*p))
+}
+
 pub fn check_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
     let (settings, projects) = {
         let s = store.lock().unwrap();
@@ -288,22 +326,64 @@ pub fn check_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
     }
     ctx.request_repaint();
 
-    check_batch(store, ctx, &settings, &targets, workers);
+    // 第一阶段：对公开 GitHub HTTPS 项目批量做轻量远程 SHA 探测（一个 curl 进程、
+    // 复用连接）；探测失败的项自动回退原来的 git 检查，不影响正确性。
+    let probe_targets: Vec<(u64, String, String)> = if settings.mirror_prefix.trim().is_empty() {
+        targets
+            .iter()
+            .filter(|p| {
+                p.kind == RepoKind::Git
+                    && !p.branch.trim().is_empty()
+                    && !p.url.trim().is_empty()
+            })
+            .map(|p| (p.id, p.url.clone(), p.branch.clone()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let probes = if probe_targets.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        crate::probe::probe_github(&settings, &probe_targets, workers.clamp(4, 16))
+    };
+    if !probe_targets.is_empty() {
+        let mut s = store.lock().unwrap();
+        s.log(
+            LogLevel::Info,
+            "检查",
+            format!(
+                "远程快速探测：成功 {} / {} 个",
+                probes.len(),
+                probe_targets.len()
+            ),
+        );
+    }
+
+    check_batch(store, ctx, &settings, &targets, workers, Some(&probes));
 
     // 只有部分项目失败时（多半是网络抖动）各重试一次；整体失败就不重试，省得等双倍超时
     let failed = failed_targets(store, &targets);
-    if !failed.is_empty() && failed.len() < targets.len() {
+    let retry: Vec<Project> = failed
+        .iter()
+        .filter(|p| is_retryable_error(&p.last_error))
+        .cloned()
+        .collect();
+    if !retry.is_empty() && retry.len() < targets.len() {
         {
             let mut s = store.lock().unwrap();
             s.log(
                 LogLevel::Info,
                 "检查",
-                format!("{} 个项目检查失败，3 秒后各重试一次", failed.len()),
+                format!(
+                    "{} 个网络类失败项目立即并行重试一次（{} 个永久错误不重试）",
+                    retry.len(),
+                    failed.len() - retry.len()
+                ),
             );
         }
         ctx.request_repaint();
-        std::thread::sleep(Duration::from_secs(3));
-        check_batch(store, ctx, &settings, &failed, 1);
+        let retry_workers = workers.min(retry.len()).max(1);
+        check_batch(store, ctx, &settings, &retry, retry_workers, None);
     }
 
     finish_check(store, ctx, &settings, total);
@@ -1549,8 +1629,6 @@ pub fn spawn(store: Store, ctx: egui::Context, saver: Saver) -> mpsc::Sender<Cmd
             let now = Instant::now();
             let wait = deadline.saturating_duration_since(now);
             let tick = wait.min(Duration::from_millis(800));
-            // 主窗口隐藏时 eframe 不会自发跑帧，这里定期唤醒，保证托盘菜单能被处理
-            ctx.request_repaint();
             match rx.recv_timeout(tick) {
                 Ok(Cmd::CheckAll) => {
                     check_all(&store, &ctx, &saver);
@@ -1848,5 +1926,20 @@ mod tests {
         assert!(!attempt.pull.ok);
         assert!(attempt.stash_pop.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permanent_errors_are_not_retried_but_network_errors_are() {
+        assert!(!is_retryable_error(
+            "fetch 失败: fatal: 'origin' does not appear to be a git repository"
+        ));
+        assert!(!is_retryable_error("本地目录不是 git 仓库"));
+        assert!(!is_retryable_error("远程跟踪分支 origin/main 不存在"));
+        assert!(is_retryable_error(
+            "git fetch 超时（>15s）已终止: Connection timed out"
+        ));
+        assert!(is_retryable_error(
+            "fetch 失败: fatal: unable to access 'https://...': Could not resolve host"
+        ));
     }
 }

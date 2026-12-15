@@ -31,6 +31,64 @@ fn show_item(cwd: Option<&PathBuf>, item: &str, target: Option<&str>, s: &Settin
     }
 }
 
+fn xml_unescape(v: &str) -> String {
+    v.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+/// 从 XML 的 `<entry ...>` 起始标签取属性（属性可能换行，所以先截到 `>`）。
+fn entry_attr(xml: &str, attr: &str) -> Option<String> {
+    let start = xml.find("<entry")?;
+    let rest = &xml[start..];
+    let end = rest.find('>')?;
+    let tag = &rest[..=end];
+    let needle = format!("{attr}=\"");
+    let p = tag.find(&needle)? + needle.len();
+    let q = tag[p..].find('"')?;
+    Some(xml_unescape(&tag[p..p + q]))
+}
+
+fn tag_text(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let p = xml.find(&open)? + open.len();
+    let q = xml[p..].find(&close)?;
+    Some(xml_unescape(xml[p..p + q].trim()))
+}
+
+/// 一次 `svn info --xml` 同时拿 revision + url，失败回退旧的逐字段命令。
+fn local_info(path: &PathBuf, s: &Settings) -> (String, String) {
+    let out = run(&["info", "--xml"], Some(path), s);
+    if out.ok {
+        if let Some(rev) = entry_attr(&out.stdout, "revision") {
+            let url = tag_text(&out.stdout, "url").unwrap_or_default();
+            return (rev, url);
+        }
+    }
+    (
+        show_item(Some(path), "revision", None, s),
+        show_item(Some(path), "url", None, s),
+    )
+}
+
+/// 一次远程 `svn info --xml -r HEAD` 同时拿 revision + commit date。
+fn remote_info(target: &str, s: &Settings) -> (String, String) {
+    let out = run(&["info", "--xml", "-r", "HEAD", target], None, s);
+    if out.ok {
+        if let Some(rev) = entry_attr(&out.stdout, "revision") {
+            let date = tag_text(&out.stdout, "date").unwrap_or_default();
+            return (rev, date);
+        }
+    }
+    (
+        show_item(None, "revision", Some(target), s),
+        show_item(None, "last-changed-date", Some(target), s),
+    )
+}
+
 fn norm_date(raw: &str) -> String {
     // 2026-12-07T11:20:33.123456Z -> 2026-12-07 11:20
     // 用 get(..16) 而不是切片：多字节字符正好压在第 16 字节上时切片会 panic
@@ -64,12 +122,11 @@ pub fn check_local(project: &Project, s: &Settings) -> CheckResult {
         res.note = "本地目录不是 SVN 工作副本".into();
         return res;
     }
-    let local_rev = show_item(Some(&path), "revision", None, s);
+    let (local_rev, local_url) = local_info(&path, s);
     if local_rev.is_empty() {
         res.note = "读取工作副本版本失败".into();
         return res;
     }
-    let local_url = show_item(Some(&path), "url", None, s);
     if !local_url.is_empty() {
         res.url = local_url.clone();
     }
@@ -82,12 +139,12 @@ pub fn check_local(project: &Project, s: &Settings) -> CheckResult {
         res.note = "无法确定 SVN 地址".into();
         return res;
     }
-    let remote_rev = show_item(None, "revision", Some(&target), s);
+    let (remote_rev, remote_date) = remote_info(&target, s);
     if remote_rev.is_empty() {
         res.note = "读取远程版本失败（网络或地址不可用）".into();
         return res;
     }
-    res.remote_time = norm_date(&show_item(None, "last-changed-date", Some(&target), s));
+    res.remote_time = norm_date(&remote_date);
     res.local_head = format!("r{}", local_rev.trim());
     res.remote_head = format!("r{}", remote_rev.trim());
 
@@ -118,13 +175,13 @@ pub fn check_remote(project: &Project, s: &Settings) -> CheckResult {
         return res;
     }
     let url = project.url.trim().to_string();
-    let remote_rev = show_item(None, "revision", Some(&url), s);
+    let (remote_rev, remote_date) = remote_info(&url, s);
     if remote_rev.is_empty() {
         res.note = "svn info 失败（网络或地址不可用）".into();
         return res;
     }
     res.remote_head = format!("r{}", remote_rev.trim());
-    res.remote_time = norm_date(&show_item(None, "last-changed-date", Some(&url), s));
+    res.remote_time = norm_date(&remote_date);
 
     let prev = project.remote_head.trim().to_string();
     if prev.is_empty() {
