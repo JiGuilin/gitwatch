@@ -19,6 +19,7 @@ pub struct App {
     tx: std::sync::mpsc::Sender<Cmd>,
     draft: Settings,
     selected: Option<u64>,
+    scroll_selected: bool,
     filter: String,
     /// 日志面板的快照，只在有新日志时重建
     logs_cache: Vec<LogEntry>,
@@ -392,15 +393,18 @@ fn argus_tab(ui: &mut egui::Ui, label: &str, selected: bool, pal: &ArgusPalette)
     resp
 }
 
+fn status_pill_width(ui: &mut egui::Ui, text: &str) -> f32 {
+    30.0 + text_width(ui, text, 12.0)
+}
+
 fn status_pill(
     ui: &mut egui::Ui,
     pal: &ArgusPalette,
     text: &str,
     color: egui::Color32,
 ) -> egui::Response {
-    let tw = text_width(ui, text, 12.0);
     let h = 24.0;
-    let w = 8.0 + 7.0 + 6.0 + tw + 9.0;
+    let w = status_pill_width(ui, text);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, egui::CornerRadius::same(10), pal.surface);
@@ -437,6 +441,25 @@ fn kv_label(ui: &mut egui::Ui, pal: &ArgusPalette, text: &str) {
 
 fn kv_value(ui: &mut egui::Ui, pal: &ArgusPalette, text: impl Into<String>) {
     ui.label(egui::RichText::new(text.into()).size(13.0).color(pal.text));
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DetailField {
+    Type,
+    Url,
+    Star,
+    Path,
+    Branch,
+    Schedule,
+    Meta,
+    Releases,
+    BehindAhead,
+    Divergence,
+    Commits,
+    RemoteCommit,
+    LastUpdate,
+    LastCheck,
+    Error,
 }
 
 impl App {
@@ -515,6 +538,7 @@ impl App {
             tx,
             draft,
             selected: None,
+            scroll_selected: true,
             filter: String::new(),
             logs_cache: Vec::new(),
             logs_seq: u64::MAX,
@@ -623,6 +647,7 @@ impl App {
             id
         };
         self.selected = Some(id);
+        self.scroll_selected = true;
         self.save_now();
         self.send_action(Cmd::CheckOne(id));
     }
@@ -656,6 +681,7 @@ impl App {
             id
         };
         self.selected = Some(id);
+        self.scroll_selected = true;
         self.save_now();
         if clone_now {
             self.send_action(Cmd::CloneRemote(id));
@@ -797,6 +823,219 @@ impl App {
     /// 列表可见性：关键字 + 类型 + 状态。点击时的范围选择也走这套规则
     /// 筛选项文字：标签保持正常字号，数量用更小、更淡的字贴在后面
     /// 返回 LayoutJob 是为了让同一段文字里出现两种字号，普通 RichText 做不到。
+    fn detail_field(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &ArgusPalette,
+        p: &Project,
+        busy: bool,
+        field: DetailField,
+        field_w: f32,
+    ) {
+        let label = match field {
+            DetailField::Type => "类型",
+            DetailField::Url => "远程地址",
+            DetailField::Star => "Star",
+            DetailField::Path => "本地目录",
+            DetailField::Branch => "分支",
+            DetailField::Schedule => "定时检查",
+            DetailField::Meta => "标签 / 备注",
+            DetailField::Releases => "发布版本",
+            DetailField::BehindAhead => "落后 / 领先",
+            DetailField::Divergence => "分叉处置",
+            DetailField::Commits => "提交",
+            DetailField::RemoteCommit => "远程最新提交",
+            DetailField::LastUpdate => "最后更新",
+            DetailField::LastCheck => "最近检查",
+            DetailField::Error => "错误",
+        };
+        ui.allocate_ui_with_layout(
+            egui::vec2(field_w, 24.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_width(field_w);
+                ui.spacing_mut().item_spacing.x = 14.0;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(78.0, 24.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_min_width(78.0);
+                        kv_label(ui, pal, label);
+                    },
+                );
+                match field {
+                    DetailField::Type => kv_value(
+                        ui,
+                        pal,
+                        if p.local_ok {
+                            format!("{} · 本地工作副本", p.kind_label())
+                        } else if !p.url.is_empty() {
+                            format!("{} · URL 跟踪（未克隆到本地）", p.kind_label())
+                        } else {
+                            "无效（既无地址也无本地目录）".to_string()
+                        },
+                    ),
+                    DetailField::Url => {
+                        kv_value(ui, pal, if p.url.is_empty() { "—" } else { p.url.as_str() });
+                    }
+                    DetailField::Star => {
+                        ui.horizontal_wrapped(|ui| {
+                            if p.stars > 0 {
+                                ui.label(
+                                    egui::RichText::new(format!("★ {}", fmt_stars(p.stars)))
+                                        .strong()
+                                        .size(13.0)
+                                        .color(pal.star),
+                                )
+                                .on_hover_text(format!(
+                                    "{} 个 Star（{}）",
+                                    p.stars,
+                                    fmt_stars(p.stars)
+                                ));
+                            } else {
+                                ui.label(egui::RichText::new("—").color(pal.muted));
+                            }
+                            if !p.stars_at.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(format!("更新于 {}", p.stars_at))
+                                        .size(12.0)
+                                        .color(pal.muted),
+                                );
+                            }
+                            if worker::star_api_url(&p.url).is_some()
+                                && busy_button(ui, busy, !busy, "刷新")
+                                    .on_hover_text("重新读取远程 Star 数")
+                                    .clicked()
+                            {
+                                self.send_action(Cmd::RefreshStars(p.id));
+                            }
+                        });
+                    }
+                    DetailField::Path => kv_value(ui, pal, p.path.as_str()),
+                    DetailField::Branch => {
+                        kv_value(ui, pal, if p.branch.is_empty() { "自动" } else { p.branch.as_str() });
+                    }
+                    DetailField::Schedule => {
+                        let mut enabled = p.enabled;
+                        if ui
+                            .checkbox(&mut enabled, "启用")
+                            .on_hover_text("开启后参与后台定时检查")
+                            .changed()
+                        {
+                            self.save_project(p.id, |x| x.enabled = enabled);
+                        }
+                    }
+                    DetailField::Meta => {
+                        ui.horizontal_wrapped(|ui| {
+                            if p.tags.is_empty() && p.note.is_empty() {
+                                ui.label(egui::RichText::new("—").size(12.0).color(pal.muted));
+                            }
+                            if !p.tags.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(p.tags.join(" "))
+                                        .size(12.0)
+                                        .color(pal.accent),
+                                );
+                            }
+                            if !p.note.is_empty() {
+                                ui.label(egui::RichText::new(&p.note).size(12.0).color(pal.text));
+                            }
+                            if ui.button("编辑").clicked() {
+                                self.meta_edit =
+                                    Some((p.id, p.tags.join(" "), p.note.clone()));
+                                self.meta_focus = true;
+                            }
+                        });
+                    }
+                    DetailField::Releases => {
+                        ui.horizontal_wrapped(|ui| {
+                            if busy_button(ui, busy, !busy, "查看版本列表")
+                                .on_hover_text("读这个仓库的发布与标签（GitHub / Gitee / GitLab）")
+                                .clicked()
+                            {
+                                self.show_project_releases = true;
+                                self.send_action(Cmd::LoadProjectReleases(p.id));
+                            }
+                            if !p.releases.is_empty() {
+                                settings_hint(ui, format!("已读 {} 个", p.releases.len()));
+                            }
+                        });
+                    }
+                    DetailField::BehindAhead => kv_value(ui, pal, format!("{} / {}", p.behind, p.ahead)),
+                    DetailField::Divergence => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "本地有 {} 个远端没有的提交",
+                                    p.ahead
+                                ))
+                                .size(12.0)
+                                .color(pal.warn),
+                            );
+                            if p.kind == RepoKind::Git
+                                && busy_button(
+                                    ui,
+                                    busy,
+                                    !busy,
+                                    egui::RichText::new("重置到远端").color(pal.danger),
+                                )
+                                .on_hover_text(
+                                    "git fetch + reset --hard 到上游分支；本地提交会先备份成 gitwatch-backup-* 的 tag",
+                                )
+                                .clicked()
+                            {
+                                self.confirm_reset = Some(p.id);
+                                self.reset_ack = false;
+                            }
+                        });
+                    }
+                    DetailField::Commits => {
+                        let lh = short_sha(&p.local_head);
+                        let rh = short_sha(&p.remote_head);
+                        kv_value(
+                            ui,
+                            pal,
+                            format!(
+                                "本地 {}  ←  远程 {}",
+                                if lh.is_empty() { "—".to_string() } else { lh },
+                                if rh.is_empty() { "—".to_string() } else { rh }
+                            ),
+                        );
+                    }
+                    DetailField::RemoteCommit => {
+                        let days = days_since(&p.remote_time);
+                        kv_value(
+                            ui,
+                            pal,
+                            if days >= 0 {
+                                format!("{}（{} 天前）", p.remote_time, days)
+                            } else {
+                                p.remote_time.clone()
+                            },
+                        );
+                    }
+                    DetailField::LastUpdate => kv_value(ui, pal, p.last_update.clone()),
+                    DetailField::LastCheck => kv_value(
+                        ui,
+                        pal,
+                        if p.last_check.is_empty() {
+                            "从未"
+                        } else {
+                            p.last_check.as_str()
+                        },
+                    ),
+                    DetailField::Error => {
+                        ui.label(
+                            egui::RichText::new(&p.last_error)
+                                .size(13.0)
+                                .color(pal.danger),
+                        );
+                    }
+                }
+            },
+        );
+    }
+
     /// 顶部：品牌、动作、状态与概览指标（Argus 风格）
     fn top_bar(
         &mut self,
@@ -815,33 +1054,39 @@ impl App {
             .iter()
             .filter(|p| p.state == CheckState::Error)
             .count();
-        let mut status = if stars_progress.is_some() {
-            "正在补齐 Star…".to_string()
+        let persisted_secs = if last_check.is_none() {
+            latest_persisted_check_secs(projects)
+        } else {
+            None
+        };
+        let elapsed_secs = match last_check {
+            Some(t) => Some(t.elapsed().as_secs()),
+            None => persisted_secs,
+        };
+        let active = busy || stars_progress.is_some();
+        let mut status = if let Some((done, total)) = stars_progress {
+            format!("正在补齐 Star… · Star {done}/{total}")
         } else if busy {
             "正在处理…".to_string()
         } else {
-            match last_check {
+            match elapsed_secs {
+                Some(secs) => fmt_ago(secs),
                 None => "尚未检查".to_string(),
-                Some(t) => fmt_ago(t.elapsed().as_secs()),
             }
         };
-        if self.draft.interval_minutes > 0 {
-            let elapsed = last_check
-                .map(|t| t.elapsed().as_secs() as u32)
-                .unwrap_or(0);
-            let remain = self
-                .draft
-                .interval_minutes
-                .saturating_mul(60)
-                .saturating_sub(elapsed);
-            status.push_str(&format!(" · {}", fmt_wait(remain)));
+        if !active && self.draft.interval_minutes > 0 {
+            if let Some(elapsed) = elapsed_secs {
+                let remain = self
+                    .draft
+                    .interval_minutes
+                    .saturating_mul(60)
+                    .saturating_sub(elapsed as u32);
+                status.push_str(&format!(" · {}", fmt_wait(remain)));
+            }
         }
-        if let Some((done, total)) = stars_progress {
-            status.push_str(&format!(" · Star {done}/{total}"));
-        }
-        let status_color = if busy || stars_progress.is_some() {
+        let status_color = if active {
             pal.accent
-        } else if last_check.is_none() {
+        } else if elapsed_secs.is_none() {
             pal.muted
         } else {
             pal.success
@@ -1046,6 +1291,7 @@ impl App {
                 self.filter.clear();
                 self.tag_filter.clear();
                 self.selected = Some(id);
+                self.scroll_selected = true;
                 self.log(
                     LogLevel::Info,
                     "托盘",
@@ -1312,6 +1558,7 @@ impl eframe::App for App {
                     None => 0,
                 };
                 self.selected = Some(ids[next]);
+                self.scroll_selected = true;
             }
         }
 
@@ -1404,18 +1651,9 @@ impl eframe::App for App {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let arrow = if self.draft.sort_desc { "↓" } else { "↑" };
-                        if ui
-                            .button(format!("排序 {arrow}"))
-                            .on_hover_text(if self.draft.sort_desc {
-                                "当前降序（新的 / 大的在前），点击切成升序"
-                            } else {
-                                "当前升序（旧的 / 小的在前），点击切成降序"
-                            })
-                            .clicked()
-                        {
-                            self.draft.sort_desc = !self.draft.sort_desc;
-                        }
-                        let combo_w = (ui.available_width() - 4.0).clamp(70.0, 104.0);
+                        let sort_btn = format!("排序{arrow}");
+                        let reserve = text_width(ui, &sort_btn, 13.0) + 24.0;
+                        let combo_w = (ui.available_width() - reserve).clamp(72.0, 104.0);
                         let sort_combo = egui::ComboBox::from_id_salt("sort_mode")
                             .selected_text(sort_label(self.draft.sort_mode))
                             .width(combo_w)
@@ -1432,9 +1670,19 @@ impl eframe::App for App {
                                 }
                             });
                         sort_combo.response.on_hover_text("列表排序方式");
+                        if ui
+                            .button(sort_btn)
+                            .on_hover_text(if self.draft.sort_desc {
+                                "当前降序（新的 / 大的在前），点击切成升序"
+                            } else {
+                                "当前升序（旧的 / 小的在前），点击切成降序"
+                            })
+                            .clicked()
+                        {
+                            self.draft.sort_desc = !self.draft.sort_desc;
+                        }
                     });
                 });
-                // 标签快捷切换：只列出项目里真的用到的标签
                 let mut tags: Vec<String> = Vec::new();
                 for p in projects.iter() {
                     for t in p.tags.iter() {
@@ -1445,9 +1693,14 @@ impl eframe::App for App {
                 }
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
+                    let half_w = if tags.is_empty() {
+                        92.0
+                    } else {
+                        ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).floor()
+                    };
                     egui::ComboBox::from_id_salt("state_filter")
                         .selected_text(state_filter_label(self.state_filter))
-                        .width(92.0)
+                        .width(half_w)
                         .show_ui(ui, |ui| {
                             for (v, label) in [(0u8, "全部状态"), (1, "有更新"), (2, "检查失败")]
                             {
@@ -1461,10 +1714,9 @@ impl eframe::App for App {
                         } else {
                             self.tag_filter.clone()
                         };
-                        let tag_w = (ui.available_width() - 4.0).max(96.0);
                         egui::ComboBox::from_id_salt("tag_filter_combo")
                             .selected_text(selected_tag)
-                            .width(tag_w)
+                            .width(half_w)
                             .show_ui(ui, |ui| {
                                 if ui
                                     .selectable_label(self.tag_filter.is_empty(), "全部标签")
@@ -1500,10 +1752,7 @@ impl eframe::App for App {
                             }
                         }
                         if ui
-                            .add_enabled(
-                                !busy && can_update_selected,
-                                egui::Button::new("更新").small(),
-                            )
+                            .add_enabled(!busy && can_update_selected, egui::Button::new("更新"))
                             .on_disabled_hover_text(if can_update_selected {
                                 "正在处理中，请稍候"
                             } else {
@@ -1540,9 +1789,25 @@ impl eframe::App for App {
                 // 行间距要在 show_rows 之前定好：它按 row_h + item_spacing 算每行偏移
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let row_h = ui.spacing().interact_size.y.max(26.0);
+                let scroll_idx = if self.scroll_selected {
+                    self.scroll_selected = false;
+                    visible.iter().position(|p| Some(p.id) == self.selected)
+                } else {
+                    None
+                };
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show_rows(ui, row_h, visible.len(), |ui, range| {
+                        if let Some(idx) = scroll_idx {
+                            let step = row_h + 2.0;
+                            let delta = idx as isize - range.start as isize;
+                            let y = ui.max_rect().top() + delta as f32 * step;
+                            let rect = egui::Rect::from_min_size(
+                                egui::pos2(ui.max_rect().left(), y),
+                                egui::vec2(ui.max_rect().width(), row_h),
+                            );
+                            ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                        }
                         for p in &visible[range] {
                             let is_local = p.local_ok;
                             let sel = self.selected == Some(p.id);
@@ -1901,6 +2166,10 @@ impl eframe::App for App {
             .iter()
             .find(|p| Some(p.id) == self.selected)
             .cloned();
+        let selected_filtered_out = selected_project.as_ref().is_some_and(|p| {
+            let f = self.filter.trim().to_lowercase();
+            !self.project_visible(p, &f)
+        });
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
@@ -1931,211 +2200,102 @@ impl eframe::App for App {
                 }
                 Some(p) => {
                     let state_color = p.state.color();
+                    let display_name = if p.name.is_empty() {
+                        "(未命名)"
+                    } else {
+                        p.name.as_str()
+                    };
+                    let state_text = p.state.label();
+                    let mut reserve = ui.spacing().item_spacing.x + status_pill_width(ui, state_text);
+                    if p.pinned {
+                        reserve += ui.spacing().item_spacing.x + status_pill_width(ui, "置顶");
+                    }
+                    let title_max = (ui.available_width() - reserve).max(80.0);
                     ui.allocate_ui_with_layout(
                         egui::vec2(ui.available_width(), 32.0),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
-                        ui.label(
-                            egui::RichText::new(if p.name.is_empty() {
-                                "(未命名)"
-                            } else {
-                                p.name.as_str()
-                            })
-                            .size(21.0)
-                            .strong()
-                            .color(pal.text),
-                        );
-                        status_pill(ui, &pal, p.state.label(), state_color);
-                        if p.pinned {
-                            status_pill(ui, &pal, "置顶", pal.warn);
-                        }
+                            let title_resp = ui
+                                .scope(|ui| {
+                                    ui.set_max_width(title_max);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(display_name)
+                                                .size(21.0)
+                                                .strong()
+                                                .color(pal.text),
+                                        )
+                                        .truncate(),
+                                    )
+                                })
+                                .inner;
+                            title_resp.on_hover_text(display_name);
+                            status_pill(ui, &pal, state_text, state_color);
+                            if p.pinned {
+                                status_pill(ui, &pal, "置顶", pal.warn);
+                            }
                         },
                     );
                     ui.add_space(4.0);
+                    if selected_filtered_out {
+                        ui.label(
+                            egui::RichText::new("当前项目不在左侧筛选结果中")
+                                .size(12.0)
+                                .color(pal.warn),
+                        );
+                        ui.add_space(2.0);
+                    }
+                    let mut detail_fields = vec![
+                        DetailField::Type,
+                        DetailField::Url,
+                        DetailField::Star,
+                    ];
+                    if !p.path.is_empty() {
+                        detail_fields.push(DetailField::Path);
+                    }
+                    detail_fields.extend([
+                        DetailField::Branch,
+                        DetailField::Schedule,
+                        DetailField::Meta,
+                        DetailField::Releases,
+                        DetailField::BehindAhead,
+                    ]);
+                    if p.ahead > 0 {
+                        detail_fields.push(DetailField::Divergence);
+                    }
+                    detail_fields.push(DetailField::Commits);
+                    if !p.remote_time.is_empty() {
+                        detail_fields.push(DetailField::RemoteCommit);
+                    }
+                    if !p.last_update.is_empty() {
+                        detail_fields.push(DetailField::LastUpdate);
+                    }
+                    detail_fields.push(DetailField::LastCheck);
+                    if !p.last_error.is_empty() {
+                        detail_fields.push(DetailField::Error);
+                    }
                     argus_card(ui, &pal, |ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    egui::Grid::new("detail")
-                        .num_columns(2)
-                        .min_row_height(18.0)
-                        .spacing([14.0, 3.0])
-                        .show(ui, |ui| {
-                        kv_label(ui, &pal, "类型");
-                        kv_value(ui, &pal, if p.local_ok {
-                            format!("{} · 本地工作副本", p.kind_label())
-                        } else if !p.url.is_empty() {
-                            format!("{} · URL 跟踪（未克隆到本地）", p.kind_label())
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        let inner_w = ui.available_width();
+                        let wide = inner_w >= 840.0;
+                        let field_w = if wide {
+                            ((inner_w - 14.0) / 2.0).floor().max(200.0)
                         } else {
-                            "无效（既无地址也无本地目录）".to_string()
-                        });
-                        ui.end_row();
-                        kv_label(ui, &pal, "远程地址");
-                        kv_value(ui, &pal, if p.url.is_empty() { "—" } else { p.url.as_str() });
-                        ui.end_row();
-                        kv_label(ui, &pal, "Star");
-                        ui.horizontal(|ui| {
-                            if p.stars > 0 {
-                                ui.label(
-                                    egui::RichText::new(format!("★ {}", fmt_stars(p.stars)))
-                                        .strong()
-                                        .size(13.0)
-                                        .color(pal.star),
-                                )
-                                .on_hover_text(format!(
-                                    "{} 个 Star（{}）",
-                                    p.stars,
-                                    fmt_stars(p.stars)
-                                ));
-                            } else {
-                                ui.label(egui::RichText::new("—").color(pal.muted));
-                            }
-                            if !p.stars_at.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(format!("更新于 {}", p.stars_at))
-                                        .size(12.0)
-                                        .color(pal.muted),
-                                );
-                            }
-                            if worker::star_api_url(&p.url).is_some()
-                                && busy_button(ui, busy, !busy, "刷新")
-                                    .on_hover_text("重新读取远程 Star 数")
-                                    .clicked()
-                            {
-                                self.send_action(Cmd::RefreshStars(p.id));
-                            }
-                        });
-                        ui.end_row();
-                        if !p.path.is_empty() {
-                            kv_label(ui, &pal, "本地目录");
-                            kv_value(ui, &pal, p.path.as_str());
-                            ui.end_row();
-                        }
-                        kv_label(ui, &pal, "分支");
-                        kv_value(ui, &pal, if p.branch.is_empty() { "自动" } else { p.branch.as_str() });
-                        ui.end_row();
-                        kv_label(ui, &pal, "定时检查");
-                        let mut enabled = p.enabled;
-                        if ui
-                            .checkbox(&mut enabled, "启用")
-                            .on_hover_text("开启后参与后台定时检查")
-                            .changed()
-                        {
-                            self.save_project(p.id, |x| x.enabled = enabled);
-                        }
-                        ui.end_row();
-                        kv_label(ui, &pal, "标签 / 备注");
-                        ui.horizontal(|ui| {
-                            if p.tags.is_empty() && p.note.is_empty() {
-                                ui.label(
-                                    egui::RichText::new("—").size(12.0).color(pal.muted),
-                                );
-                            }
-                            if !p.tags.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(p.tags.join(" "))
-                                        .size(12.0)
-                                        .color(pal.accent),
-                                );
-                            }
-                            if !p.note.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(&p.note)
-                                        .size(12.0)
-                                        .color(pal.text),
-                                );
-                            }
-                            if ui.button("编辑").clicked() {
-                                self.meta_edit =
-                                    Some((p.id, p.tags.join(" "), p.note.clone()));
-                                self.meta_focus = true;
-                            }
-                        });
-                        ui.end_row();
-                        kv_label(ui, &pal, "发布版本");
-                        ui.horizontal(|ui| {
-                            if busy_button(ui, busy, !busy, "查看版本列表")
-                                .on_hover_text("读这个仓库的发布与标签（GitHub / Gitee / GitLab）")
-                                .clicked()
-                            {
-                                self.show_project_releases = true;
-                                self.send_action(Cmd::LoadProjectReleases(p.id));
-                            }
-                            if !p.releases.is_empty() {
-                                settings_hint(ui, format!("已读 {} 个", p.releases.len()));
-                            }
-                        });
-                        ui.end_row();
-                        kv_label(ui, &pal, "落后 / 领先");
-                        kv_value(ui, &pal, format!("{} / {}", p.behind, p.ahead));
-                        ui.end_row();
-                        if p.ahead > 0 {
-                            kv_label(ui, &pal, "分叉处置");
+                            inner_w.max(200.0)
+                        };
+                        for pair in detail_fields.chunks(if wide { 2 } else { 1 }) {
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "本地有 {} 个远端没有的提交",
-                                        p.ahead
-                                    ))
-                                    .size(12.0)
-                                    .color(pal.warn),
-                                );
-                                if p.kind == RepoKind::Git
-                                    && busy_button(
-                                        ui,
-                                        busy,
-                                        !busy,
-                                        egui::RichText::new("重置到远端")
-                                            .color(pal.danger),
-                                    )
-                                    .on_hover_text(
-                                        "git fetch + reset --hard 到上游分支；本地提交会先备份成 gitwatch-backup-* 的 tag",
-                                    )
-                                    .clicked()
-                                {
-                                    self.confirm_reset = Some(p.id);
-                                    self.reset_ack = false;
+                                ui.spacing_mut().item_spacing.x = 14.0;
+                                self.detail_field(ui, &pal, p, busy, pair[0], field_w);
+                                if let Some(&second) = pair.get(1) {
+                                    self.detail_field(ui, &pal, p, busy, second, field_w);
+                                } else if wide {
+                                    ui.allocate_space(egui::vec2(field_w, 1.0));
                                 }
                             });
-                            ui.end_row();
                         }
-                        kv_label(ui, &pal, "提交");
-                        let lh = short_sha(&p.local_head);
-                        let rh = short_sha(&p.remote_head);
-                        kv_value(ui, &pal, format!(
-                            "本地 {}  ←  远程 {}",
-                            if lh.is_empty() { "—".to_string() } else { lh },
-                            if rh.is_empty() { "—".to_string() } else { rh }
-                        ));
-                        ui.end_row();
-                        if !p.remote_time.is_empty() {
-                            kv_label(ui, &pal, "远程最新提交");
-                            let days = days_since(&p.remote_time);
-                            kv_value(ui, &pal, if days >= 0 {
-                                format!("{}（{} 天前）", p.remote_time, days)
-                            } else {
-                                p.remote_time.clone()
-                            });
-                            ui.end_row();
-                        }
-                        if !p.last_update.is_empty() {
-                            kv_label(ui, &pal, "最后更新");
-                            kv_value(ui, &pal, p.last_update.clone());
-                            ui.end_row();
-                        }
-                        kv_label(ui, &pal, "最近检查");
-                        kv_value(ui, &pal, if p.last_check.is_empty() { "从未" } else { p.last_check.as_str() });
-                        ui.end_row();
-                        if !p.last_error.is_empty() {
-                            kv_label(ui, &pal, "错误");
-                            ui.label(
-                                egui::RichText::new(&p.last_error)
-                                    .size(13.0)
-                                    .color(pal.danger),
-                            );
-                            ui.end_row();
-                        }
-                    });
-                    ui.add_space(5.0);
-                    ui.separator();
+                        ui.add_space(5.0);
+                        ui.separator();
                     ui.add_space(1.0);
                     ui.horizontal_wrapped(|ui| {
                         if busy_button(ui, busy, !busy, "检查此项目").clicked() {
@@ -2363,6 +2523,20 @@ fn days_since(ts: &str) -> i64 {
         Ok(t) => (chrono::Local::now().naive_local() - t).num_days(),
         Err(_) => -1,
     }
+}
+
+fn latest_persisted_check_secs(projects: &[Project]) -> Option<u64> {
+    let latest = projects
+        .iter()
+        .filter(|p| !p.last_check.trim().is_empty())
+        .max_by(|a, b| a.last_check.cmp(&b.last_check))?;
+    let t = chrono::NaiveDateTime::parse_from_str(latest.last_check.trim(), "%Y-%m-%d %H:%M:%S")
+        .ok()?;
+    let secs = chrono::Local::now()
+        .naive_local()
+        .signed_duration_since(t)
+        .num_seconds();
+    Some(secs.max(0) as u64)
 }
 
 fn fmt_ago(secs: u64) -> String {
