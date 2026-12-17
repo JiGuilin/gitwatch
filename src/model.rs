@@ -255,9 +255,9 @@ pub struct Project {
     /// 仅运行时使用：最近提交/版本日志
     #[serde(skip)]
     pub recent_log: Vec<String>,
-    /// 仅运行时使用：正在检查/更新/克隆
+    /// 仅运行时使用：当前操作提示（正在检查/更新/克隆/重置）；空 = 空闲
     #[serde(skip)]
-    pub checking: bool,
+    pub activity: String,
     /// 远程分支最新提交时间（YYYY-MM-DD HH:MM）
     #[serde(default)]
     pub remote_time: String,
@@ -317,7 +317,7 @@ impl Default for Project {
             last_check: String::new(),
             last_error: String::new(),
             recent_log: Vec::new(),
-            checking: false,
+            activity: String::new(),
             remote_time: String::new(),
             last_update: String::new(),
             notified_remote_head: String::new(),
@@ -336,6 +336,14 @@ impl Default for Project {
 }
 
 impl Project {
+    pub fn is_checking(&self) -> bool {
+        !self.activity.is_empty()
+    }
+
+    pub fn can_pull(&self) -> bool {
+        self.local_ok && matches!(self.state, CheckState::Behind | CheckState::Diverged)
+    }
+
     pub fn has_local(&self) -> bool {
         if self.path.is_empty() {
             return false;
@@ -410,12 +418,15 @@ pub struct PendingToast {
     pub has_error: bool,
 }
 
+#[derive(Default)]
 pub struct Shared {
     pub settings: Settings,
     pub projects: Vec<Project>,
     pub logs: Vec<LogEntry>,
     pub pending_toast: Option<PendingToast>,
     pub busy: bool,
+    /// 已排队或正在执行的后台操作数
+    pub busy_count: usize,
     pub last_check_at: Option<Instant>,
     /// Star 补齐进度（已完成, 总数）；None = 没在跑
     pub stars_progress: Option<(usize, usize)>,
@@ -430,6 +441,16 @@ pub struct Shared {
 }
 
 impl Shared {
+    pub fn queue_busy(&mut self) {
+        self.busy_count += 1;
+        self.busy = true;
+    }
+
+    pub fn finish_busy(&mut self) {
+        self.busy_count = self.busy_count.saturating_sub(1);
+        self.busy = self.busy_count > 0;
+    }
+
     pub fn log(&mut self, level: LogLevel, scope: &str, msg: impl Into<String>) {
         let entry = LogEntry {
             ts: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
@@ -504,5 +525,18 @@ mod tests {
         assert_eq!(short_sha("abcdef1234"), "abcdef1");
         assert_eq!(short_sha("abc"), "abc");
         assert_eq!(short_sha("   "), "");
+    }
+
+    #[test]
+    fn busy_tracks_queued_and_running_actions() {
+        let mut s = Shared::default();
+        assert!(!s.busy);
+        s.queue_busy();
+        s.queue_busy();
+        assert!(s.busy);
+        s.finish_busy();
+        assert!(s.busy);
+        s.finish_busy();
+        assert!(!s.busy);
     }
 }

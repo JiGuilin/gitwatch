@@ -10,15 +10,20 @@ pub type Saver = Arc<dyn Fn() + Send + Sync>;
 pub enum Cmd {
     CheckAll,
     CheckOne(u64),
+    CheckMany(Vec<u64>),
     Update(u64),
+    UpdateMany(Vec<u64>),
     CloneRemote(u64),
     DeleteLocal(u64),
+    DeleteMany(Vec<u64>),
     LoadStars(u64),
+    RefreshStars(u64),
     LoadStarsAll,
     ResetToRemote(u64),
     LoadReleases,
     LoadProjectReleases(u64),
     LoadLog(u64),
+    RefreshLog(u64),
     Translate(String),
     Reschedule,
     Shutdown,
@@ -58,10 +63,10 @@ fn sanitize(name: &str) -> String {
     s
 }
 
-fn mark_checking(store: &Store, id: u64, on: bool) {
+fn set_activity(store: &Store, id: u64, label: &str) {
     let mut s = store.lock().unwrap();
     if let Some(p) = s.projects.iter_mut().find(|x| x.id == id) {
-        p.checking = on;
+        p.activity = label.to_string();
     }
 }
 
@@ -91,7 +96,7 @@ fn apply_result(store: &Store, pid: u64, res: &CheckResult) {
             p.url = res.url.clone();
         }
         p.last_check = now;
-        p.checking = false;
+        p.activity.clear();
         p.dirty = res.dirty;
         // 检查失败时 remote_time 是空的，别把上次的时间清掉（按更新时间排序会乱）
         if !res.remote_time.is_empty() {
@@ -260,14 +265,14 @@ fn check_batch(
     probes: Option<&std::collections::HashMap<u64, String>>,
 ) {
     parallel_for(targets, workers, |p| {
-        mark_checking(store, p.id, true);
+        set_activity(store, p.id, "正在检查…");
         ctx.request_repaint();
         let res = probes
             .and_then(|m| m.get(&p.id))
             .and_then(|head| check_with_probe(settings, p, head))
             .unwrap_or_else(|| check_one(settings, p));
         apply_result(store, p.id, &res);
-        mark_checking(store, p.id, false);
+        set_activity(store, p.id, "");
         ctx.request_repaint();
     });
 }
@@ -317,7 +322,6 @@ pub fn check_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
     let workers = parallel_of(&settings).min(total.max(1));
     {
         let mut s = store.lock().unwrap();
-        s.busy = true;
         s.log(
             LogLevel::Info,
             "检查",
@@ -393,7 +397,6 @@ pub fn check_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
 /// 汇总：写回提醒标记、记日志、攒 toast（通知去重：HEAD 或错误文本没变就不弹）
 fn finish_check(store: &Store, ctx: &egui::Context, settings: &Settings, total: usize) {
     let mut s = store.lock().unwrap();
-    s.busy = false;
     s.last_check_at = Some(Instant::now());
     let list: Vec<Target> = s
         .projects
@@ -466,6 +469,10 @@ fn finish_check(store: &Store, ctx: &egui::Context, settings: &Settings, total: 
 }
 
 pub fn check_single(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
+    check_single_inner(store, ctx, saver, id);
+}
+
+fn check_single_inner(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
     let (settings, p) = {
         let s = store.lock().unwrap();
         (
@@ -474,12 +481,18 @@ pub fn check_single(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) 
         )
     };
     let Some(p) = p else { return };
-    mark_checking(store, id, true);
+    set_activity(store, id, "正在检查…");
     ctx.request_repaint();
     let res = check_one(&settings, &p);
     apply_result(store, id, &res);
     saver();
     ctx.request_repaint();
+}
+
+pub fn check_many(store: &Store, ctx: &egui::Context, saver: &Saver, ids: Vec<u64>) {
+    for id in ids {
+        check_single_inner(store, ctx, saver, id);
+    }
 }
 
 /// 更新被跳过（本地有未提交改动等）：记日志、必要时挂个提示，然后收尾
@@ -503,9 +516,8 @@ fn update_skipped(
             pp.last_error = format!("本地改动未提交：{why}");
         }
     }
-    s.busy = false;
     drop(s);
-    mark_checking(store, id, false);
+    set_activity(store, id, "");
     ctx.request_repaint();
 }
 
@@ -530,6 +542,10 @@ fn log_pull_outcome(s: &mut Shared, id: u64, name: &str, out: &git::GitOut, text
 }
 
 pub fn update_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
+    update_one_inner(store, ctx, saver, id);
+}
+
+fn update_one_inner(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
     let (settings, p) = {
         let s = store.lock().unwrap();
         (
@@ -549,15 +565,19 @@ pub fn update_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
         );
         return;
     }
+    if !p.can_pull() {
+        let mut s = store.lock().unwrap();
+        s.log(LogLevel::Info, &p.name, "当前没有可拉取的更新，跳过");
+        return;
+    }
 
     {
         let mut s = store.lock().unwrap();
-        s.busy = true;
         s.log(LogLevel::Info, &p.name, "开始更新（git pull）");
     }
     ctx.request_repaint();
 
-    mark_checking(store, id, true);
+    set_activity(store, id, "正在更新…");
     ctx.request_repaint();
     // 脏文件 → stash → pull → pop 这条路径和命令行 --update 共用
     let attempt = match p.kind {
@@ -590,7 +610,6 @@ pub fn update_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
     {
         let mut s = store.lock().unwrap();
         log_pull_outcome(&mut s, id, &p.name, &out, &text);
-        s.busy = false;
     }
     if let Some(pop) = attempt.stash_pop {
         let mut s = store.lock().unwrap();
@@ -617,6 +636,12 @@ pub fn update_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
     apply_result(store, id, &res);
     saver();
     ctx.request_repaint();
+}
+
+pub fn update_many(store: &Store, ctx: &egui::Context, saver: &Saver, ids: Vec<u64>) {
+    for id in ids {
+        update_one_inner(store, ctx, saver, id);
+    }
 }
 
 pub fn clone_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
@@ -646,7 +671,6 @@ pub fn clone_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
     let dest = base.join(sanitize(&p.name));
     {
         let mut s = store.lock().unwrap();
-        s.busy = true;
         s.log(
             LogLevel::Info,
             &p.name,
@@ -655,7 +679,7 @@ pub fn clone_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
     }
     ctx.request_repaint();
 
-    mark_checking(store, id, true);
+    set_activity(store, id, "正在克隆…");
     ctx.request_repaint();
     let out = match p.kind {
         RepoKind::Svn => crate::svn::checkout(&p.url, &dest, &settings),
@@ -679,7 +703,6 @@ pub fn clone_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
                 s.log(LogLevel::Info, &p.name, txt);
             }
         }
-        s.busy = false;
     }
     if out.ok {
         let p2 = {
@@ -694,6 +717,7 @@ pub fn clone_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
             apply_result(store, id, &res);
         }
     }
+    set_activity(store, id, "");
     saver();
     ctx.request_repaint();
 }
@@ -1459,9 +1483,8 @@ fn finish_reset(
             Ok(msg) => s.log(LogLevel::Ok, name, msg.clone()),
             Err(e) => s.log(LogLevel::Error, name, format!("重置失败：{e}")),
         }
-        s.busy = false;
     }
-    mark_checking(store, id, false);
+    set_activity(store, id, "");
     ctx.request_repaint();
     if let Some(rc) = recheck {
         // 重置完立刻复核，让列表状态跟上
@@ -1470,6 +1493,7 @@ fn finish_reset(
         (rc.saver)();
         ctx.request_repaint();
     }
+    ctx.request_repaint();
 }
 
 /// 把本地硬重置到远端分支：先打一个备份 tag，再 fetch + reset --hard。
@@ -1499,7 +1523,7 @@ pub fn reset_to_remote(store: &Store, ctx: &egui::Context, saver: &Saver, id: u6
     }
     let path = PathBuf::from(&p.path);
     let to = Duration::from_secs(settings.git_timeout_secs.clamp(10, 3600));
-    mark_checking(store, id, true);
+    set_activity(store, id, "正在重置…");
     ctx.request_repaint();
 
     // 1) 先给当前 HEAD 打 tag，重置错了还能找回
@@ -1595,30 +1619,58 @@ pub fn delete_local_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u
         );
         return;
     }
-    match std::fs::remove_dir_all(&path) {
-        Ok(()) => {
-            let mut s = store.lock().unwrap();
-            if let Some(pp) = s.projects.iter_mut().find(|x| x.id == id) {
-                pp.path.clear();
-                pp.local_head.clear();
-                pp.ahead = 0;
-                pp.behind = 0;
-                pp.state = CheckState::Unknown;
-                pp.recent_log.clear();
-                pp.last_error.clear();
-                pp.last_check.clear();
-                pp.checking = false;
-                pp.refresh_local();
+    let removed = std::fs::remove_dir_all(&path);
+    {
+        let mut s = store.lock().unwrap();
+        match removed {
+            Ok(()) => {
+                if let Some(pp) = s.projects.iter_mut().find(|x| x.id == id) {
+                    pp.path.clear();
+                    pp.local_head.clear();
+                    pp.ahead = 0;
+                    pp.behind = 0;
+                    pp.state = CheckState::Unknown;
+                    pp.recent_log.clear();
+                    pp.last_error.clear();
+                    pp.last_check.clear();
+                    pp.activity.clear();
+                    pp.refresh_local();
+                }
+                s.log(LogLevel::Ok, &p.name, format!("已删除本地文件夹 {raw}"));
             }
-            s.log(LogLevel::Ok, &p.name, format!("已删除本地文件夹 {raw}"));
-        }
-        Err(e) => {
-            let mut s = store.lock().unwrap();
-            s.log(LogLevel::Error, &p.name, format!("删除失败: {e}"));
+            Err(e) => {
+                s.log(LogLevel::Error, &p.name, format!("删除失败: {e}"));
+            }
         }
     }
     saver();
     ctx.request_repaint();
+}
+
+pub fn delete_many(store: &Store, ctx: &egui::Context, saver: &Saver, ids: Vec<u64>) {
+    for id in ids {
+        delete_local_one(store, ctx, saver, id);
+    }
+}
+
+fn is_tracked_cmd(cmd: &Cmd) -> bool {
+    matches!(
+        cmd,
+        Cmd::CheckAll
+            | Cmd::CheckOne(_)
+            | Cmd::CheckMany(_)
+            | Cmd::Update(_)
+            | Cmd::UpdateMany(_)
+            | Cmd::CloneRemote(_)
+            | Cmd::DeleteLocal(_)
+            | Cmd::DeleteMany(_)
+            | Cmd::RefreshStars(_)
+            | Cmd::LoadStarsAll
+            | Cmd::ResetToRemote(_)
+            | Cmd::LoadReleases
+            | Cmd::LoadProjectReleases(_)
+            | Cmd::RefreshLog(_)
+    )
 }
 
 pub fn spawn(store: Store, ctx: egui::Context, saver: Saver) -> mpsc::Sender<Cmd> {
@@ -1630,28 +1682,52 @@ pub fn spawn(store: Store, ctx: egui::Context, saver: Saver) -> mpsc::Sender<Cmd
             let wait = deadline.saturating_duration_since(now);
             let tick = wait.min(Duration::from_millis(800));
             match rx.recv_timeout(tick) {
-                Ok(Cmd::CheckAll) => {
-                    check_all(&store, &ctx, &saver);
-                    deadline = next_deadline(&store);
+                Ok(cmd) => {
+                    let tracked = is_tracked_cmd(&cmd);
+                    let mut reschedule = false;
+                    match cmd {
+                        Cmd::CheckAll => {
+                            check_all(&store, &ctx, &saver);
+                            reschedule = true;
+                        }
+                        Cmd::CheckOne(id) => check_single(&store, &ctx, &saver, id),
+                        Cmd::CheckMany(ids) => check_many(&store, &ctx, &saver, ids),
+                        Cmd::Update(id) => update_one(&store, &ctx, &saver, id),
+                        Cmd::UpdateMany(ids) => update_many(&store, &ctx, &saver, ids),
+                        Cmd::CloneRemote(id) => clone_one(&store, &ctx, &saver, id),
+                        Cmd::DeleteLocal(id) => delete_local_one(&store, &ctx, &saver, id),
+                        Cmd::DeleteMany(ids) => delete_many(&store, &ctx, &saver, ids),
+                        Cmd::LoadStars(id) | Cmd::RefreshStars(id) => {
+                            stars_one(&store, &ctx, &saver, id)
+                        }
+                        Cmd::LoadStarsAll => stars_all(&store, &ctx, &saver),
+                        Cmd::ResetToRemote(id) => reset_to_remote(&store, &ctx, &saver, id),
+                        Cmd::LoadReleases => load_releases(&store, &ctx),
+                        Cmd::LoadProjectReleases(id) => {
+                            load_project_releases(&store, &ctx, id)
+                        }
+                        Cmd::LoadLog(id) | Cmd::RefreshLog(id) => load_log(&store, &ctx, id),
+                        Cmd::Translate(text) => translate_one(&store, &ctx, text),
+                        Cmd::Reschedule => {
+                            deadline = next_deadline(&store);
+                        }
+                        Cmd::Shutdown => break,
+                    }
+                    if tracked {
+                        store.lock().unwrap().finish_busy();
+                        ctx.request_repaint();
+                    }
+                    if reschedule {
+                        deadline = next_deadline(&store);
+                    }
                 }
-                Ok(Cmd::CheckOne(id)) => check_single(&store, &ctx, &saver, id),
-                Ok(Cmd::Update(id)) => update_one(&store, &ctx, &saver, id),
-                Ok(Cmd::CloneRemote(id)) => clone_one(&store, &ctx, &saver, id),
-                Ok(Cmd::DeleteLocal(id)) => delete_local_one(&store, &ctx, &saver, id),
-                Ok(Cmd::LoadStars(id)) => stars_one(&store, &ctx, &saver, id),
-                Ok(Cmd::LoadStarsAll) => stars_all(&store, &ctx, &saver),
-                Ok(Cmd::ResetToRemote(id)) => reset_to_remote(&store, &ctx, &saver, id),
-                Ok(Cmd::LoadReleases) => load_releases(&store, &ctx),
-                Ok(Cmd::LoadProjectReleases(id)) => load_project_releases(&store, &ctx, id),
-                Ok(Cmd::LoadLog(id)) => load_log(&store, &ctx, id),
-                Ok(Cmd::Translate(text)) => translate_one(&store, &ctx, text),
-                Ok(Cmd::Reschedule) => {
-                    deadline = next_deadline(&store);
-                }
-                Ok(Cmd::Shutdown) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if Instant::now() >= deadline {
+                        store.lock().unwrap().queue_busy();
+                        ctx.request_repaint();
                         check_all(&store, &ctx, &saver);
+                        store.lock().unwrap().finish_busy();
+                        ctx.request_repaint();
                         deadline = next_deadline(&store);
                     }
                 }
@@ -1941,5 +2017,31 @@ mod tests {
         assert!(is_retryable_error(
             "fetch 失败: fatal: unable to access 'https://...': Could not resolve host"
         ));
+    }
+
+    #[test]
+    fn action_commands_hold_busy_but_auto_loads_do_not() {
+        let actions = [
+            Cmd::CheckAll,
+            Cmd::CheckOne(1),
+            Cmd::CheckMany(vec![1, 2]),
+            Cmd::Update(1),
+            Cmd::UpdateMany(vec![1, 2]),
+            Cmd::CloneRemote(1),
+            Cmd::DeleteLocal(1),
+            Cmd::DeleteMany(vec![1, 2]),
+            Cmd::RefreshStars(1),
+            Cmd::LoadStarsAll,
+            Cmd::ResetToRemote(1),
+            Cmd::LoadReleases,
+            Cmd::LoadProjectReleases(1),
+            Cmd::RefreshLog(1),
+        ];
+        for cmd in &actions {
+            assert!(is_tracked_cmd(cmd), "操作应占用 busy");
+        }
+        assert!(!is_tracked_cmd(&Cmd::LoadLog(1)));
+        assert!(!is_tracked_cmd(&Cmd::LoadStars(1)));
+        assert!(!is_tracked_cmd(&Cmd::Reschedule));
     }
 }

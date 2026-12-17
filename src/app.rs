@@ -241,9 +241,10 @@ impl App {
             settings: cfg.settings,
             projects: cfg.projects,
             logs: Vec::new(),
-            pending_toast: None,
-            busy: false,
-            last_check_at: None,
+               pending_toast: None,
+               busy: false,
+               busy_count: 0,
+               last_check_at: None,
             stars_progress: None,
             logs_seq: 0,
             translations: Default::default(),
@@ -409,7 +410,7 @@ impl App {
         };
         self.selected = Some(id);
         self.save_now();
-        let _ = self.tx.send(Cmd::CheckOne(id));
+        self.send_action(Cmd::CheckOne(id));
     }
 
     fn add_remote(&mut self, url: String, name: String, branch: String, clone_now: bool) {
@@ -443,9 +444,9 @@ impl App {
         self.selected = Some(id);
         self.save_now();
         if clone_now {
-            let _ = self.tx.send(Cmd::CloneRemote(id));
+            self.send_action(Cmd::CloneRemote(id));
         } else {
-            let _ = self.tx.send(Cmd::CheckOne(id));
+            self.send_action(Cmd::CheckOne(id));
         }
     }
 
@@ -482,7 +483,7 @@ impl App {
             self.save_now();
             // 只查刚加进来的这些；查全部是浪费，用户只是加了新项目
             for id in new_ids {
-                let _ = self.tx.send(Cmd::CheckOne(id));
+                self.send_action(Cmd::CheckOne(id));
             }
         }
         (added, skipped)
@@ -641,41 +642,37 @@ impl App {
             if ui.button("＋ 添加项目").clicked() {
                 self.show_add = true;
             }
-            if ui
-                .add_enabled(!busy, egui::Button::new("立即检查"))
-                .clicked()
-            {
-                let _ = self.tx.send(Cmd::CheckAll);
+            if busy_button(ui, !busy, "立即检查").clicked() {
+                self.send_action(Cmd::CheckAll);
             }
             let update_count = projects
                 .iter()
-                .filter(|p| {
-                    p.enabled
-                        && p.local_ok
-                        && matches!(p.state, CheckState::Behind | CheckState::Diverged)
-                })
+                .filter(|p| p.enabled && p.can_pull())
                 .count();
-            if ui
-                .add_enabled(
-                    !busy && update_count > 0,
-                    egui::Button::new(format!("全部更新 ({update_count})")),
-                )
-                .clicked()
+            if busy_button(
+                ui,
+                !busy && update_count > 0,
+                format!("全部更新 ({update_count})"),
+            )
+            .clicked()
             {
-                for p in projects.iter().filter(|p| {
-                    p.enabled
-                        && p.local_ok
-                        && matches!(p.state, CheckState::Behind | CheckState::Diverged)
-                }) {
-                    let _ = self.tx.send(Cmd::Update(p.id));
+                let ids: Vec<u64> = projects
+                    .iter()
+                    .filter(|p| p.enabled && p.can_pull())
+                    .map(|p| p.id)
+                    .collect();
+                if !ids.is_empty() {
+                    self.send_action(Cmd::UpdateMany(ids));
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("设置").clicked() {
                     self.show_settings = true;
                 }
-                let mut status = if busy {
-                    "正在检查…".to_string()
+                let mut status = if stars_progress.is_some() {
+                    "正在补齐 Star…".to_string()
+                } else if busy {
+                    "正在处理…".to_string()
                 } else {
                     match last_check {
                         None => "尚未检查".to_string(),
@@ -717,6 +714,13 @@ impl App {
         self.save_now();
     }
 
+    fn send_action(&mut self, cmd: Cmd) {
+        self.shared.lock().unwrap().queue_busy();
+        if self.tx.send(cmd).is_err() {
+            self.shared.lock().unwrap().finish_busy();
+        }
+    }
+
     fn project_visible(&self, p: &Project, f: &str) -> bool {
         if !self.tag_filter.is_empty()
             && !p
@@ -745,6 +749,7 @@ impl App {
         if !self.confirm_batch_delete {
             return;
         }
+        let busy = self.shared.lock().unwrap().busy;
         let targets: Vec<(u64, String, String)> = {
             let s = self.shared.lock().unwrap();
             s.projects
@@ -790,15 +795,13 @@ impl App {
                 ui.checkbox(&mut self.batch_delete_ack, "我确认删除上面这些本地文件夹");
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            self.batch_delete_ack && !targets.is_empty(),
-                            egui::Button::new(
-                                egui::RichText::new("删除")
-                                    .color(egui::Color32::from_rgb(232, 96, 96)),
-                            ),
-                        )
-                        .clicked()
+                    if busy_button(
+                        ui,
+                        self.batch_delete_ack && !targets.is_empty() && !busy,
+                        egui::RichText::new("删除")
+                            .color(egui::Color32::from_rgb(232, 96, 96)),
+                    )
+                    .clicked()
                     {
                         confirm = true;
                     }
@@ -808,8 +811,9 @@ impl App {
                 });
             });
         if confirm {
-            for (id, _, _) in targets.iter() {
-                let _ = self.tx.send(Cmd::DeleteLocal(*id));
+            let ids: Vec<u64> = targets.iter().map(|(id, _, _)| *id).collect();
+            if !ids.is_empty() {
+                self.send_action(Cmd::DeleteMany(ids));
             }
             self.log(
                 LogLevel::Info,
@@ -887,7 +891,7 @@ impl App {
                 format!("已加载 {count} 个项目（本地 {local} 个）"),
             );
             if self.draft.check_on_start {
-                let _ = self.tx.send(Cmd::CheckAll);
+                self.send_action(Cmd::CheckAll);
             }
             if self.pending_hide {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -948,7 +952,10 @@ impl App {
                 crate::tray::Action::Show => self.show_main(ctx),
                 crate::tray::Action::JumpToDirty => self.jump_to_dirty(ctx),
                 crate::tray::Action::CheckNow => {
-                    let _ = self.tx.send(Cmd::CheckAll);
+                    let busy = self.shared.lock().unwrap().busy;
+                    if !busy {
+                        self.send_action(Cmd::CheckAll);
+                    }
                 }
                 crate::tray::Action::Quit => {
                     self.save_now();
@@ -1025,8 +1032,9 @@ impl eframe::App for App {
         // 快捷键
         let ctrl = ctx.input(|i| i.modifiers.command || i.modifiers.ctrl);
         let plain = !ctrl && ctx.input(|i| !i.modifiers.shift);
-        if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
-            let _ = self.tx.send(Cmd::CheckAll);
+        let is_busy = self.shared.lock().unwrap().busy;
+        if !is_busy && ctx.input(|i| i.key_pressed(egui::Key::F5)) {
+            self.send_action(Cmd::CheckAll);
         }
         if ctrl && ctx.input(|i| i.key_pressed(egui::Key::F)) {
             self.focus_filter = true;
@@ -1218,23 +1226,48 @@ impl eframe::App for App {
                 }
                 if !self.multi.is_empty() {
                     ui.add_space(2.0);
+                    let can_update_selected = projects
+                        .iter()
+                        .any(|p| self.multi.contains(&p.id) && p.can_pull());
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new(format!("已选 {}", self.multi.len()))
                                 .size(11.0)
                                 .color(egui::Color32::from_gray(150)),
                         );
-                        if ui.small_button("检查").clicked() {
-                            for id in self.multi.clone() {
-                                let _ = self.tx.send(Cmd::CheckOne(id));
+                        if busy_small_button(ui, !busy, "检查").clicked() {
+                            let ids = self.multi.clone();
+                            if !ids.is_empty() {
+                                self.send_action(Cmd::CheckMany(ids));
                             }
                         }
-                        if ui.small_button("更新").clicked() {
-                            for id in self.multi.clone() {
-                                let _ = self.tx.send(Cmd::Update(id));
+                        if ui
+                            .add_enabled(
+                                !busy && can_update_selected,
+                                egui::Button::new("更新").small(),
+                            )
+                            .on_disabled_hover_text(if can_update_selected {
+                                "正在处理中，请稍候"
+                            } else {
+                                "所选项目没有可拉取的更新"
+                            })
+                            .clicked()
+                        {
+                            let ids: Vec<u64> = self
+                                .multi
+                                .iter()
+                                .copied()
+                                .filter(|id| {
+                                    projects
+                                        .iter()
+                                        .any(|p| p.id == *id && p.can_pull())
+                                })
+                                .collect();
+                            if !ids.is_empty() {
+                                self.send_action(Cmd::UpdateMany(ids));
                             }
                         }
-                        if ui.small_button("删除本地").clicked() {
+                        if busy_small_button(ui, !busy, "删除本地").clicked() {
                             self.confirm_batch_delete = true;
                             self.batch_delete_ack = false;
                         }
@@ -1359,12 +1392,12 @@ impl eframe::App for App {
                             // 状态文字单独占右侧一块，长名字只会被截断，压不到状态
                             // 「已是最新」重复几十行却没信息量，安静的项目不占右侧宽度
                             let quiet =
-                                !p.checking && p.state == CheckState::UpToDate && p.dirty == 0;
+                                !p.is_checking() && p.state == CheckState::UpToDate && p.dirty == 0;
                             let (status_text, status_color) = if quiet {
                                 (String::new(), egui::Color32::TRANSPARENT)
-                            } else if p.checking {
+                            } else if p.is_checking() {
                                 (
-                                    "正在检查…".to_string(),
+                                    p.activity.clone(),
                                     egui::Color32::from_rgb(122, 170, 247),
                                 )
                             } else if p.dirty > 0
@@ -1416,7 +1449,7 @@ impl eframe::App for App {
                             );
                             // 行内文字不参与文本选择，否则悬停会变成 I 形光标
                             row.style_mut().interaction.selectable_labels = false;
-                            let dot = if p.checking {
+                            let dot = if p.is_checking() {
                                 egui::Color32::from_rgb(122, 170, 247)
                             } else {
                                 p.state.color()
@@ -1680,12 +1713,11 @@ impl eframe::App for App {
                                 );
                             }
                             if worker::star_api_url(&p.url).is_some()
-                                && ui
-                                    .small_button("刷新")
+                                && busy_small_button(ui, !busy, "刷新")
                                     .on_hover_text("重新读取远程 Star 数")
                                     .clicked()
                             {
-                                let _ = self.tx.send(Cmd::LoadStars(p.id));
+                                self.send_action(Cmd::RefreshStars(p.id));
                             }
                         });
                         ui.end_row();
@@ -1724,13 +1756,12 @@ impl eframe::App for App {
                         ui.end_row();
                         ui.label("发布版本");
                         ui.horizontal(|ui| {
-                            if ui
-                                .button("查看版本列表")
+                            if busy_button(ui, !busy, "查看版本列表")
                                 .on_hover_text("读这个仓库的发布与标签（GitHub / Gitee / GitLab）")
                                 .clicked()
                             {
                                 self.show_project_releases = true;
-                                let _ = self.tx.send(Cmd::LoadProjectReleases(p.id));
+                                self.send_action(Cmd::LoadProjectReleases(p.id));
                             }
                             if !p.releases.is_empty() {
                                 settings_hint(ui, format!("已读 {} 个", p.releases.len()));
@@ -1752,18 +1783,16 @@ impl eframe::App for App {
                                     .color(egui::Color32::from_rgb(232, 170, 60)),
                                 );
                                 if p.kind == RepoKind::Git
-                                    && ui
-                                        .add_enabled(
-                                            !busy,
-                                            egui::Button::new(
-                                                egui::RichText::new("重置到远端")
-                                                    .color(egui::Color32::from_rgb(232, 96, 96)),
-                                            ),
-                                        )
-                                        .on_hover_text(
-                                            "git fetch + reset --hard 到上游分支；本地提交会先备份成 gitwatch-backup-* 的 tag",
-                                        )
-                                        .clicked()
+                                    && busy_button(
+                                        ui,
+                                        !busy,
+                                        egui::RichText::new("重置到远端")
+                                            .color(egui::Color32::from_rgb(232, 96, 96)),
+                                    )
+                                    .on_hover_text(
+                                        "git fetch + reset --hard 到上游分支；本地提交会先备份成 gitwatch-backup-* 的 tag",
+                                    )
+                                    .clicked()
                                 {
                                     self.confirm_reset = Some(p.id);
                                     self.reset_ack = false;
@@ -1806,8 +1835,8 @@ impl eframe::App for App {
                     });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(!busy, egui::Button::new("检查此项目")).clicked() {
-                            let _ = self.tx.send(Cmd::CheckOne(p.id));
+                        if busy_button(ui, !busy && !p.is_checking(), "检查此项目").clicked() {
+                            self.send_action(Cmd::CheckOne(p.id));
                         }
                         if ui
                             .button(if p.pinned { "取消置顶" } else { "置顶" })
@@ -1821,22 +1850,29 @@ impl eframe::App for App {
                         // 只显示当下真能用的动作，别摆一排灰按钮
                         if can_update {
                             if ui
-                                .add_enabled(!busy, egui::Button::new("更新（git pull）"))
+                                .add_enabled(
+                                !busy && !p.is_checking() && p.can_pull(),
+                                    egui::Button::new("更新（git pull）"),
+                                )
+                                .on_disabled_hover_text(if p.can_pull() {
+                                    "正在处理中，请稍候"
+                                } else {
+                                    "当前没有可拉取的更新"
+                                })
                                 .clicked()
                             {
-                                let _ = self.tx.send(Cmd::Update(p.id));
+                                self.send_action(Cmd::Update(p.id));
                             }
                             if ui.button("打开目录").clicked() {
                                 let _ = open::that(&p.path);
                             }
                         }
                         if can_clone
-                            && ui
-                                .add_enabled(!busy, egui::Button::new("克隆到本地"))
+                            && busy_button(ui, !busy, "克隆到本地")
                                 .on_hover_text("把这个 URL 跟踪项目克隆成本地工作副本")
                                 .clicked()
                         {
-                            let _ = self.tx.send(Cmd::CloneRemote(p.id));
+                            self.send_action(Cmd::CloneRemote(p.id));
                         }
                         if p.url.starts_with("http") && ui.button("打开网页").clicked() {
                             let _ = open::that(&p.url);
@@ -1844,17 +1880,15 @@ impl eframe::App for App {
                         if ui.button("移除").clicked() {
                             self.remove(p.id);
                         }
-                        if ui
-                            .add_enabled(
-                                can_update && !busy,
-                                egui::Button::new(
-                                    egui::RichText::new("删除本地文件夹")
-                                        .color(egui::Color32::from_rgb(232, 96, 96)),
-                                ),
-                            )
-                            .on_hover_text("整个删掉磁盘上的工作副本；项目仍留在列表里，需要时可以重新克隆")
-                            .on_disabled_hover_text("这个项目没有本地工作副本")
-                            .clicked()
+                        if busy_button(
+                            ui,
+                            can_update && !busy,
+                            egui::RichText::new("删除本地文件夹")
+                                .color(egui::Color32::from_rgb(232, 96, 96)),
+                        )
+                        .on_hover_text("整个删掉磁盘上的工作副本；项目仍留在列表里，需要时可以重新克隆")
+                        .on_disabled_hover_text("这个项目没有本地工作副本")
+                        .clicked()
                         {
                             self.confirm_delete = Some(p.id);
                             self.delete_ack = false;
@@ -1879,12 +1913,11 @@ impl eframe::App for App {
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if self.detail_tab == 0
-                                && ui
-                                    .button("刷新")
+                                && busy_button(ui, !busy, "刷新")
                                     .on_hover_text("重新读取该仓库最近的提交 / 版本记录")
                                     .clicked()
                             {
-                                let _ = self.tx.send(Cmd::LoadLog(p.id));
+                            self.send_action(Cmd::RefreshLog(p.id));
                             }
                         });
                     });
@@ -2179,6 +2212,41 @@ fn has_is_case_insensitive_and_allocation_free() {
     assert!(has("abc", ""));
     assert!(!has("abc", "abcd"));
     assert!(!has("abc", "xyz"));
+}
+
+#[test]
+fn pull_is_enabled_only_for_local_behind_or_diverged() {
+    let mut p = Project::default();
+    p.local_ok = true;
+    p.state = CheckState::UpToDate;
+    assert!(!p.can_pull());
+    p.state = CheckState::Behind;
+    assert!(p.can_pull());
+    p.state = CheckState::Diverged;
+    assert!(p.can_pull());
+    p.state = CheckState::Ahead;
+    assert!(!p.can_pull());
+    p.local_ok = false;
+    p.state = CheckState::Behind;
+    assert!(!p.can_pull());
+}
+
+fn busy_button(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    label: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    ui.add_enabled(enabled, egui::Button::new(label))
+        .on_disabled_hover_text("正在处理中，请稍候")
+}
+
+fn busy_small_button(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    label: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    ui.add_enabled(enabled, egui::Button::new(label).small())
+        .on_disabled_hover_text("正在处理中，请稍候")
 }
 
 fn text_width(ui: &egui::Ui, text: &str, size: f32) -> f32 {
@@ -2602,6 +2670,7 @@ impl App {
     }
 
     fn settings_page_appearance(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let busy = self.shared.lock().unwrap().busy;
         settings_section(ui, "外观", "只影响本机显示，不影响检查行为");
         settings_grid("set_look").show(ui, |ui| {
             ui.label("主题");
@@ -2691,12 +2760,11 @@ impl App {
         settings_grid("set_data").show(ui, |ui| {
             ui.label("Star 数");
             ui.horizontal(|ui| {
-                if ui
-                    .button("补齐所有项目")
+                if busy_button(ui, !busy, "补齐所有项目")
                     .on_hover_text("只查没有值或超过 6 小时的项目，已有值的不重复请求")
                     .clicked()
                 {
-                    let _ = self.tx.send(Cmd::LoadStarsAll);
+                    self.send_action(Cmd::LoadStarsAll);
                 }
                 settings_hint(ui, "进度见顶部状态栏与运行日志");
             });
@@ -2762,13 +2830,12 @@ impl App {
             ui.end_row();
             ui.label("版本与下载");
             ui.horizontal(|ui| {
-                if ui
-                    .button("查看版本列表")
+                if busy_button(ui, !busy, "查看版本列表")
                     .on_hover_text("从 GitHub Releases 读取已发布的版本，一键打开下载页")
                     .clicked()
                 {
                     self.show_releases = true;
-                    let _ = self.tx.send(Cmd::LoadReleases);
+                    self.send_action(Cmd::LoadReleases);
                 }
                 settings_hint(ui, format!("当前 {}", env!("CARGO_PKG_VERSION")));
             });
@@ -2883,6 +2950,7 @@ impl App {
             self.show_project_releases = false;
             return;
         };
+        let busy = self.shared.lock().unwrap().busy;
         let mut open = true;
         egui::Window::new(format!("版本与下载 · {name}"))
             .open(&mut open)
@@ -2891,9 +2959,9 @@ impl App {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if ui.small_button("刷新").clicked() {
+                    if busy_small_button(ui, !busy, "刷新").clicked() {
                         if let Some(id) = self.selected {
-                            let _ = self.tx.send(Cmd::LoadProjectReleases(id));
+                            self.send_action(Cmd::LoadProjectReleases(id));
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3015,7 +3083,10 @@ impl App {
         if !self.show_releases {
             return;
         }
-        let releases = self.shared.lock().unwrap().releases.clone();
+        let (releases, busy) = {
+            let s = self.shared.lock().unwrap();
+            (s.releases.clone(), s.busy)
+        };
         let cur = env!("CARGO_PKG_VERSION");
         let mut open = true;
         egui::Window::new("版本与下载")
@@ -3026,8 +3097,8 @@ impl App {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(format!("当前版本 {cur}")).size(12.0));
-                    if ui.small_button("刷新").clicked() {
-                        let _ = self.tx.send(Cmd::LoadReleases);
+                    if busy_small_button(ui, !busy, "刷新").clicked() {
+                        self.send_action(Cmd::LoadReleases);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("打开 Releases 页面").clicked() {
@@ -3168,6 +3239,7 @@ impl App {
             self.confirm_reset = None;
             return;
         };
+        let busy = self.shared.lock().unwrap().busy;
         let mut open = true;
         let mut cancel = false;
         let mut confirm = false;
@@ -3209,15 +3281,13 @@ impl App {
                 ui.checkbox(&mut self.reset_ack, "我确认把本地重置到远端");
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            self.reset_ack,
-                            egui::Button::new(
-                                egui::RichText::new("重置")
-                                    .color(egui::Color32::from_rgb(232, 96, 96)),
-                            ),
-                        )
-                        .clicked()
+                    if busy_button(
+                        ui,
+                        self.reset_ack && !busy,
+                        egui::RichText::new("重置")
+                            .color(egui::Color32::from_rgb(232, 96, 96)),
+                    )
+                    .clicked()
                     {
                         confirm = true;
                     }
@@ -3227,7 +3297,7 @@ impl App {
                 });
             });
         if confirm {
-            let _ = self.tx.send(Cmd::ResetToRemote(id));
+            self.send_action(Cmd::ResetToRemote(id));
             self.log(
                 LogLevel::Info,
                 name.as_str(),
@@ -3256,6 +3326,7 @@ impl App {
             self.confirm_delete = None;
             return;
         };
+        let busy = self.shared.lock().unwrap().busy;
         let mut open = true;
         let mut cancel = false;
         let mut confirm = false;
@@ -3294,15 +3365,13 @@ impl App {
                 ui.checkbox(&mut self.delete_ack, "我确认删除这个目录");
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            self.delete_ack,
-                            egui::Button::new(
-                                egui::RichText::new("删除")
-                                    .color(egui::Color32::from_rgb(232, 96, 96)),
-                            ),
-                        )
-                        .clicked()
+                    if busy_button(
+                        ui,
+                        self.delete_ack && !busy,
+                        egui::RichText::new("删除")
+                            .color(egui::Color32::from_rgb(232, 96, 96)),
+                    )
+                    .clicked()
                     {
                         confirm = true;
                     }
@@ -3312,7 +3381,7 @@ impl App {
                 });
             });
         if confirm {
-            let _ = self.tx.send(Cmd::DeleteLocal(id));
+            self.send_action(Cmd::DeleteLocal(id));
             self.log(
                 LogLevel::Info,
                 name.as_str(),
