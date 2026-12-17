@@ -407,20 +407,12 @@ pub fn check_local(project: &Project, s: &Settings) -> CheckResult {
         Some(&path),
         &git_args(
             s,
-            &[
-                "rev-parse",
-                "HEAD",
-                &format!("refs/remotes/{upstream}"),
-            ],
+            &["rev-parse", "HEAD", &format!("refs/remotes/{upstream}")],
         ),
         timeout_of(s),
     );
     let pair_ok = if pair.ok {
-        let mut it = pair
-            .stdout
-            .lines()
-            .map(str::trim)
-            .filter(|x| !x.is_empty());
+        let mut it = pair.stdout.lines().map(str::trim).filter(|x| !x.is_empty());
         match (it.next(), it.next()) {
             (Some(h), Some(u)) => Some((h.to_string(), u.to_string())),
             _ => None,
@@ -455,13 +447,12 @@ pub fn check_local(project: &Project, s: &Settings) -> CheckResult {
     }
 
     // 远程 head 没变就直接复用上次的提交时间，不必每次都跑 git log
-    res.remote_time = if project.remote_head.trim() == res.remote_head
-        && !project.remote_time.is_empty()
-    {
-        project.remote_time.clone()
-    } else {
-        commit_time(&path, &format!("refs/remotes/{upstream}"), s)
-    };
+    res.remote_time =
+        if project.remote_head.trim() == res.remote_head && !project.remote_time.is_empty() {
+            project.remote_time.clone()
+        } else {
+            commit_time(&path, &format!("refs/remotes/{upstream}"), s)
+        };
 
     // 本地 HEAD == 远程跟踪 head：一定是最新，不需要再跑 rev-list 和 status
     if res.local_head == res.remote_head {
@@ -580,22 +571,14 @@ pub fn check_local_unchanged(
         Some(&path),
         &git_args(
             s,
-            &[
-                "rev-parse",
-                "HEAD",
-                &format!("refs/remotes/{upstream}"),
-            ],
+            &["rev-parse", "HEAD", &format!("refs/remotes/{upstream}")],
         ),
         timeout_of(s),
     );
     if !out.ok {
         return None;
     }
-    let mut it = out
-        .stdout
-        .lines()
-        .map(str::trim)
-        .filter(|x| !x.is_empty());
+    let mut it = out.stdout.lines().map(str::trim).filter(|x| !x.is_empty());
     let (local, upstream_head) = (it.next()?, it.next()?);
     if local != project.local_head.trim() || upstream_head != probed_head {
         return None;
@@ -607,10 +590,7 @@ pub fn check_local_unchanged(
     };
     let note = match project.state {
         CheckState::Behind => format!("落后 {} 个提交", project.behind),
-        CheckState::Diverged => format!(
-            "落后 {} / 领先 {} 个提交",
-            project.behind, project.ahead
-        ),
+        CheckState::Diverged => format!("落后 {} / 领先 {} 个提交", project.behind, project.ahead),
         CheckState::Ahead => format!("领先 {} 个提交", project.ahead),
         _ => "已是最新".to_string(),
     };

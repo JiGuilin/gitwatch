@@ -43,10 +43,7 @@ pub fn github_atom_url(repo_url: &str, branch: &str) -> Option<String> {
 
 /// 从 Atom feed 的第一个 entry 读取最新提交 SHA。
 pub fn parse_atom_head(body: &str) -> Option<String> {
-    let first_entry = body
-        .find("<entry>")
-        .map(|i| &body[i..])
-        .unwrap_or(body);
+    let first_entry = body.find("<entry>").map(|i| &body[i..]).unwrap_or(body);
     let marker = "Grit::Commit/";
     let pos = first_entry.find(marker)? + marker.len();
     let sha = first_entry.get(pos..pos + 40)?;
@@ -72,11 +69,8 @@ pub fn probe_github(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir: PathBuf = std::env::temp_dir().join(format!(
-        "gitwatch-probe-{}-{}",
-        std::process::id(),
-        stamp
-    ));
+    let dir: PathBuf =
+        std::env::temp_dir().join(format!("gitwatch-probe-{}-{}", std::process::id(), stamp));
     if fs::create_dir_all(&dir).is_err() {
         return found;
     }

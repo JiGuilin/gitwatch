@@ -336,9 +336,7 @@ pub fn check_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
         targets
             .iter()
             .filter(|p| {
-                p.kind == RepoKind::Git
-                    && !p.branch.trim().is_empty()
-                    && !p.url.trim().is_empty()
+                p.kind == RepoKind::Git && !p.branch.trim().is_empty() && !p.url.trim().is_empty()
             })
             .map(|p| (p.id, p.url.clone(), p.branch.clone()))
             .collect()
@@ -1491,7 +1489,6 @@ fn finish_reset(
         let res = git::check_local(rc.p, rc.settings);
         apply_result(store, id, &res);
         (rc.saver)();
-        ctx.request_repaint();
     }
     ctx.request_repaint();
 }
@@ -1703,9 +1700,7 @@ pub fn spawn(store: Store, ctx: egui::Context, saver: Saver) -> mpsc::Sender<Cmd
                         Cmd::LoadStarsAll => stars_all(&store, &ctx, &saver),
                         Cmd::ResetToRemote(id) => reset_to_remote(&store, &ctx, &saver, id),
                         Cmd::LoadReleases => load_releases(&store, &ctx),
-                        Cmd::LoadProjectReleases(id) => {
-                            load_project_releases(&store, &ctx, id)
-                        }
+                        Cmd::LoadProjectReleases(id) => load_project_releases(&store, &ctx, id),
                         Cmd::LoadLog(id) | Cmd::RefreshLog(id) => load_log(&store, &ctx, id),
                         Cmd::Translate(text) => translate_one(&store, &ctx, text),
                         Cmd::Reschedule => {
@@ -2043,5 +2038,41 @@ mod tests {
         assert!(!is_tracked_cmd(&Cmd::LoadLog(1)));
         assert!(!is_tracked_cmd(&Cmd::LoadStars(1)));
         assert!(!is_tracked_cmd(&Cmd::Reschedule));
+    }
+
+    #[test]
+    fn update_skips_project_that_is_already_up_to_date() {
+        let dir = std::env::temp_dir().join(format!(
+            "gitwatch-skip-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        let p = Project {
+            id: 77,
+            name: "skip-check".into(),
+            path: dir.to_string_lossy().to_string(),
+            state: CheckState::UpToDate,
+            local_ok: true,
+            ..Default::default()
+        };
+        let store: Store = Arc::new(Mutex::new(Shared::default()));
+        store.lock().unwrap().projects.push(p);
+        let ctx = egui::Context::default();
+        let saver: Saver = Arc::new(|| {});
+        update_one_inner(&store, &ctx, &saver, 77);
+        {
+            let s = store.lock().unwrap();
+            assert!(s
+                .logs
+                .iter()
+                .any(|l| l.msg.contains("当前没有可拉取的更新，跳过")));
+            assert!(!s.busy);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
