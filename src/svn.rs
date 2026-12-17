@@ -32,11 +32,11 @@ fn show_item(cwd: Option<&PathBuf>, item: &str, target: Option<&str>, s: &Settin
 }
 
 fn xml_unescape(v: &str) -> String {
-    v.replace("&amp;", "&")
-        .replace("&lt;", "<")
+    v.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 /// 从 XML 的 `<entry ...>` 起始标签取属性（属性可能换行，所以先截到 `>`）。
@@ -198,33 +198,80 @@ pub fn check_remote(project: &Project, s: &Settings) -> CheckResult {
     res
 }
 
-/// 读取最近版本日志（-q 只取头部信息）：r2 | admin | 2026-12-07 11:35
+fn xml_tag(body: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = body.find(&open)? + open.len();
+    let end = body[start..].find(&close)? + start;
+    Some(xml_unescape(body[start..end].trim()))
+}
+
+fn xml_attr(tag: &str, name: &str) -> Option<String> {
+    let needle = format!("{name}=\"");
+    let start = tag.find(&needle)? + needle.len();
+    let end = tag[start..].find('"')? + start;
+    Some(xml_unescape(&tag[start..end]))
+}
+
+fn xml_log_date(raw: &str) -> String {
+    match chrono::DateTime::parse_from_rfc3339(raw.trim()) {
+        Ok(dt) => dt
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string(),
+        Err(_) => norm_date(raw),
+    }
+}
+
+/// 解析 `svn log --xml`；XML 固定 UTF-8，中文提交说明不会因系统代码页乱码
+fn parse_log_xml(xml: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut rest = xml;
+    while let Some(pos) = rest.find("<logentry") {
+        let after = &rest[pos..];
+        let Some(gt) = after.find('>') else { break };
+        let open_tag = &after[..gt];
+        let body_start = gt + 1;
+        let Some(close) = after[body_start..].find("</logentry>") else {
+            break;
+        };
+        let body = &after[body_start..body_start + close];
+        let rev = xml_attr(open_tag, "revision").unwrap_or_else(|| "?".to_string());
+        let author = xml_tag(body, "author").unwrap_or_else(|| "—".to_string());
+        let date = xml_tag(body, "date")
+            .map(|d| xml_log_date(&d))
+            .unwrap_or_default();
+        let msg = xml_tag(body, "msg")
+            .map(|m| {
+                m.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        let head = format!("r{rev} | {author} | {date}");
+        if msg.is_empty() {
+            lines.push(head);
+        } else {
+            lines.push(format!("{head} · {msg}"));
+        }
+        rest = &after[body_start + close + "</logentry>".len()..];
+    }
+    lines
+}
+
+/// 读取最近版本日志，包含提交说明
 pub fn recent_log(target: &str, limit: usize, s: &Settings) -> Vec<String> {
     let n = limit.to_string();
-    let out = run(&["log", "-l", &n, "-q", target], None, s);
+    let out = run(&["log", "--xml", "-l", &n, target], None, s);
     if !out.ok {
         return vec![format!(
             "读取版本日志失败: {}",
             git::first_line(&out.combined())
         )];
     }
-    let mut lines = Vec::new();
-    for raw in out.stdout.lines() {
-        let t = raw.trim();
-        if t.is_empty() || t.starts_with('-') {
-            continue;
-        }
-        let parts: Vec<&str> = t.splitn(4, '|').map(|x| x.trim()).collect();
-        if parts.len() >= 3 {
-            let date = parts[2].split('(').next().unwrap_or("").trim();
-            let date = date.split('.').next().unwrap_or(date).trim();
-            let short: String = date.chars().take(16).collect();
-            lines.push(format!("{} | {} | {}", parts[0], parts[1], short.trim()));
-        } else {
-            lines.push(t.to_string());
-        }
-    }
-    lines
+    parse_log_xml(&out.stdout)
 }
 
 pub fn working_copy_url(path: &PathBuf, s: &Settings) -> String {
@@ -257,7 +304,7 @@ pub fn version() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::norm_date;
+    use super::{norm_date, parse_log_xml};
 
     #[test]
     fn norm_date_trims_to_minutes_and_survives_multibyte() {
@@ -270,5 +317,30 @@ mod tests {
             norm_date("二〇二六年十二月七日十一点二十分"),
             "二〇二六年十二月七日十一点二十分"
         );
+    }
+
+    #[test]
+    fn parse_log_xml_keeps_chinese_commit_message() {
+        let raw = "\
+<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<log>
+<logentry revision=\"128\">
+<author>alice</author>
+<date>2026-12-17T06:37:00.000000Z</date>
+<msg>修复登录超时
+补充重试日志 &amp; &lt;tag&gt;</msg>
+</logentry>
+<logentry
+   revision=\"127\">
+<date>2026-12-16T01:05:21.000000Z</date>
+<msg>初始化仓库</msg>
+</logentry>
+</log>";
+        let lines = parse_log_xml(raw);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("r128 | alice | "));
+        assert!(lines[0].ends_with(" · 修复登录超时 补充重试日志 & <tag>"));
+        assert!(lines[1].starts_with("r127 | — | "));
+        assert!(lines[1].ends_with(" · 初始化仓库"));
     }
 }
