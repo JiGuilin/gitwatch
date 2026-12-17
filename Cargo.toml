@@ -1,6 +1,6 @@
 [package]
 name = "gitwatch"
-version = "0.5.8"
+version = "0.5.9"
 edition = "2021"
 description = "GitHub 项目更新检查器"
 
