@@ -170,7 +170,9 @@ pub struct Settings {
     pub win_x: f32,
     pub win_y: f32,
     pub font_path: String,
-    pub dark: bool,
+    /// 主题模式：0 = 跟随系统，1 = 浅色，2 = 深色
+    #[serde(default)]
+    pub theme_mode: u8,
     pub max_logs: usize,
     /// 日志面板自动滚动到最新一条（默认开）
     pub log_autoscroll: bool,
@@ -215,7 +217,7 @@ impl Default for Settings {
             win_x: 0.0,
             win_y: 0.0,
             font_path: String::new(),
-            dark: true,
+            theme_mode: 0,
             max_logs: 2000,
             log_autoscroll: true,
             repos_dir: String::new(),
