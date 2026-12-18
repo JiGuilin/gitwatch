@@ -80,6 +80,7 @@ fn main() -> anyhow::Result<()> {
     // 记住上次的窗口大小与位置
     let mut vb = eframe::egui::ViewportBuilder::default()
         .with_icon(icon::icon_data())
+        .with_decorations(false)
         .with_inner_size([1120.0, 740.0])
         .with_min_inner_size([880.0, 560.0])
         .with_title(format!(
@@ -282,6 +283,9 @@ fn headless_check() -> anyhow::Result<()> {
         busy_count: 0,
         last_check_at: None,
         stars_progress: None,
+        check_progress: None,
+        check_stage: String::new(),
+        next_check_at: None,
         star_rate_limited_until: worker::star_limit_from_epoch(cfg.star_rate_limited_until),
         logs_seq: 0,
         translations: Default::default(),

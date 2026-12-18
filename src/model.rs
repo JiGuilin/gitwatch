@@ -435,6 +435,12 @@ pub struct Shared {
     pub last_check_at: Option<Instant>,
     /// Star 补齐进度（已完成, 总数）；None = 没在跑
     pub stars_progress: Option<(usize, usize)>,
+    /// 批量检查进度（已完成, 总数）
+    pub check_progress: Option<(usize, usize)>,
+    /// 批量检查当前阶段说明
+    pub check_stage: String,
+    /// 下一次自动检查时间
+    pub next_check_at: Option<Instant>,
     /// Star API 触发限流后的全局暂停截止时间
     pub star_rate_limited_until: Option<Instant>,
     /// 已读取的发布列表（仅运行时）

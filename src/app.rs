@@ -362,6 +362,12 @@ fn apply_argus_style(ctx: &egui::Context, dark: bool) -> ArgusPalette {
 }
 
 fn argus_tab(ui: &mut egui::Ui, label: &str, selected: bool, pal: &ArgusPalette) -> egui::Response {
+    let resp = ui.add(egui::Button::new(argus_tab_text(label, selected, pal)).frame(false));
+    paint_argus_tab(ui, &resp, selected, pal);
+    resp
+}
+
+fn argus_tab_text(label: &str, selected: bool, pal: &ArgusPalette) -> egui::RichText {
     let mut text = egui::RichText::new(label).size(13.0).color(if selected {
         pal.accent
     } else {
@@ -370,7 +376,26 @@ fn argus_tab(ui: &mut egui::Ui, label: &str, selected: bool, pal: &ArgusPalette)
     if selected {
         text = text.strong();
     }
-    let resp = ui.add(egui::Button::new(text).frame(false));
+    text
+}
+
+fn argus_tab_fixed(
+    ui: &mut egui::Ui,
+    label: &str,
+    selected: bool,
+    pal: &ArgusPalette,
+    width: f32,
+) -> egui::Response {
+    let h = ui.spacing().interact_size.y.max(24.0);
+    let resp = ui.add_sized(
+        egui::vec2(width, h),
+        egui::Button::new(argus_tab_text(label, selected, pal)).frame(false),
+    );
+    paint_argus_tab(ui, &resp, selected, pal);
+    resp
+}
+
+fn paint_argus_tab(ui: &mut egui::Ui, resp: &egui::Response, selected: bool, pal: &ArgusPalette) {
     if selected {
         let r = resp.rect;
         ui.painter().rect_filled(
@@ -390,7 +415,6 @@ fn argus_tab(ui: &mut egui::Ui, label: &str, selected: bool, pal: &ArgusPalette)
             egui::StrokeKind::Inside,
         );
     }
-    resp
 }
 
 fn status_pill_width(ui: &mut egui::Ui, text: &str) -> f32 {
@@ -424,6 +448,78 @@ fn status_pill(
         pal.text,
     );
     resp
+}
+
+fn project_status_icon(ui: &mut egui::Ui, state: CheckState, checking: bool, pal: &ArgusPalette) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+    if checking {
+        ui.put(rect, egui::Spinner::new().size(13.0).color(pal.accent));
+        return;
+    }
+    let color = state.color();
+    let c = rect.center();
+    let tile = egui::Rect::from_center_size(c, egui::vec2(14.0, 14.0));
+    let painter = ui.painter();
+    let alpha = if ui.visuals().dark_mode { 44 } else { 28 };
+    let bg = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha);
+    painter.rect_filled(tile, 4, bg);
+    let stroke = egui::Stroke::new(1.6, color);
+    match state {
+        CheckState::UpToDate => {
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(c.x - 3.2, c.y + 0.2),
+                    egui::pos2(c.x - 1.0, c.y + 2.4),
+                    egui::pos2(c.x + 3.4, c.y - 2.6),
+                ],
+                stroke,
+            ));
+        }
+        CheckState::Behind => {
+            painter.line_segment(
+                [egui::pos2(c.x, c.y - 3.2), egui::pos2(c.x, c.y + 2.8)],
+                stroke,
+            );
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(c.x - 2.6, c.y + 0.8),
+                    egui::pos2(c.x, c.y + 3.4),
+                    egui::pos2(c.x + 2.6, c.y + 0.8),
+                ],
+                stroke,
+            ));
+        }
+        CheckState::Ahead => {
+            painter.line_segment(
+                [egui::pos2(c.x, c.y + 3.2), egui::pos2(c.x, c.y - 2.8)],
+                stroke,
+            );
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(c.x - 2.6, c.y - 0.8),
+                    egui::pos2(c.x, c.y - 3.4),
+                    egui::pos2(c.x + 2.6, c.y - 0.8),
+                ],
+                stroke,
+            ));
+        }
+        CheckState::Error => {
+            painter.line_segment(
+                [egui::pos2(c.x, c.y - 3.2), egui::pos2(c.x, c.y + 0.8)],
+                stroke,
+            );
+            painter.circle_filled(egui::pos2(c.x, c.y + 3.0), 1.3, color);
+        }
+        CheckState::Diverged => {
+            painter.circle_filled(c, 2.8, color);
+        }
+        _ => {
+            painter.line_segment(
+                [egui::pos2(c.x - 3.2, c.y), egui::pos2(c.x + 3.2, c.y)],
+                stroke,
+            );
+        }
+    }
 }
 
 fn argus_card(ui: &mut egui::Ui, pal: &ArgusPalette, add: impl FnOnce(&mut egui::Ui)) {
@@ -481,6 +577,9 @@ impl App {
             busy_count: 0,
             last_check_at: None,
             stars_progress: None,
+            check_progress: None,
+            check_stage: String::new(),
+            next_check_at: None,
             star_rate_limited_until: star_limit,
             logs_seq: 0,
             translations: Default::default(),
@@ -1041,62 +1140,32 @@ impl App {
         );
     }
 
-    /// 顶部：品牌、动作、状态与概览指标（Argus 风格）
-    fn top_bar(
-        &mut self,
-        ui: &mut egui::Ui,
-        busy: bool,
-        last_check: Option<std::time::Instant>,
-        stars_progress: Option<(usize, usize)>,
-        projects: &[Project],
-    ) {
+    /// 顶部一体化标题栏：品牌、动作与窗口控制
+    fn top_bar(&mut self, ui: &mut egui::Ui, busy: bool, projects: &[Project]) {
         let pal = palette_for(ui.visuals().dark_mode);
         let update_count = projects
             .iter()
             .filter(|p| p.enabled && p.can_pull())
             .count();
-        let error_count = projects
-            .iter()
-            .filter(|p| p.state == CheckState::Error)
-            .count();
-        let persisted_secs = if last_check.is_none() {
-            latest_persisted_check_secs(projects)
-        } else {
-            None
-        };
-        let elapsed_secs = match last_check {
-            Some(t) => Some(t.elapsed().as_secs()),
-            None => persisted_secs,
-        };
-        let active = busy || stars_progress.is_some();
-        let mut status = if let Some((done, total)) = stars_progress {
-            format!("正在补齐 Star… · Star {done}/{total}")
-        } else if busy {
-            "正在处理…".to_string()
-        } else {
-            match elapsed_secs {
-                Some(secs) => fmt_ago(secs),
-                None => "尚未检查".to_string(),
-            }
-        };
-        if !active && self.draft.interval_minutes > 0 {
-            if let Some(elapsed) = elapsed_secs {
-                let remain = self
-                    .draft
-                    .interval_minutes
-                    .saturating_mul(60)
-                    .saturating_sub(elapsed as u32);
-                status.push_str(&format!(" · {}", fmt_wait(remain)));
-            }
-        }
-        let status_color = if active {
-            pal.accent
-        } else if elapsed_secs.is_none() {
-            pal.muted
-        } else {
-            pal.success
-        };
 
+        let bar_rect = ui.max_rect();
+        let drag_rect = egui::Rect::from_min_size(
+            bar_rect.min,
+            egui::vec2((bar_rect.width() - 450.0).max(120.0), bar_rect.height()),
+        );
+        let drag = ui.interact(
+            drag_rect,
+            ui.scope_id().with("titlebar_drag"),
+            egui::Sense::click_and_drag(),
+        );
+        if drag.drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        if drag.double_clicked() {
+            let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+        }
         ui.horizontal(|ui| {
             ui.add(egui::Image::new(egui::load::SizedTexture::new(
                 self.logo.id(),
@@ -1104,17 +1173,35 @@ impl App {
             )));
             ui.label(
                 egui::RichText::new("GitWatch")
-                    .size(18.0)
+                    .size(17.0)
                     .strong()
                     .color(pal.text),
             )
             .on_hover_text("仓库更新监视 · 关闭窗口后仍在托盘运行");
-            ui.add_space(4.0);
-            status_pill(ui, &pal, &status, status_color);
-            if error_count > 0 {
-                status_pill(ui, &pal, &format!("{error_count} 个检查失败"), pal.danger);
-            }
+            ui.label(
+                egui::RichText::new(env!("CARGO_PKG_VERSION"))
+                    .size(11.0)
+                    .color(pal.muted),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if title_button(ui, TitleButton::Close, &pal).clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+                let max_kind = if maximized {
+                    TitleButton::Restore
+                } else {
+                    TitleButton::Maximize
+                };
+                if title_button(ui, max_kind, &pal).clicked() {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                }
+                if title_button(ui, TitleButton::Minimize, &pal).clicked() {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+                ui.add_space(6.0);
                 if ui.button("设置").clicked() {
                     self.show_settings = true;
                 }
@@ -1151,6 +1238,161 @@ impl App {
             });
         });
         ui.add_space(2.0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bottom_status_bar(
+        &self,
+        ui: &mut egui::Ui,
+        pal: &ArgusPalette,
+        projects: &[Project],
+        busy: bool,
+        stars_progress: Option<(usize, usize)>,
+        check_progress: Option<(usize, usize)>,
+        check_stage: &str,
+    ) {
+        let frac_of = |d: usize, t: usize| {
+            if t > 0 {
+                Some((d as f32 / t as f32).clamp(0.0, 1.0))
+            } else {
+                None
+            }
+        };
+        let active =
+            busy || stars_progress.is_some() || check_progress.is_some() || !check_stage.is_empty();
+        let (text, frac, color) = if let Some((done, total)) = stars_progress {
+            (
+                format!("正在补齐 Star…  {done}/{total}"),
+                frac_of(done, total),
+                pal.accent,
+            )
+        } else if !check_stage.is_empty() {
+            if let Some((done, total)) = check_progress {
+                (
+                    format!("{check_stage}  {done}/{total}"),
+                    frac_of(done, total),
+                    pal.accent,
+                )
+            } else {
+                (check_stage.to_string(), None, pal.accent)
+            }
+        } else if let Some((done, total)) = check_progress {
+            (
+                format!("正在检查项目…  {done}/{total}"),
+                frac_of(done, total),
+                pal.accent,
+            )
+        } else if busy {
+            ("正在处理…".to_string(), None, pal.accent)
+        } else {
+            ("就绪".to_string(), None, pal.success)
+        };
+        let right_text = if active {
+            frac.map(|f| format!("{}%", (f * 100.0).round() as i32))
+                .unwrap_or_else(|| "处理中".to_string())
+        } else {
+            let update_count = projects
+                .iter()
+                .filter(|p| p.enabled && p.can_pull())
+                .count();
+            let error_count = projects
+                .iter()
+                .filter(|p| p.state == CheckState::Error)
+                .count();
+            let local = projects.iter().filter(|p| p.local_ok).count();
+            let mut parts = vec![
+                format!("全部 {}", projects.len()),
+                format!("本地 {local}"),
+                format!("URL {}", projects.len() - local),
+            ];
+            if update_count > 0 {
+                parts.push(format!("{update_count} 个有更新"));
+            }
+            if error_count > 0 {
+                parts.push(format!("{error_count} 个失败"));
+            }
+            if self.draft.interval_minutes == 0 {
+                parts.push("自动检查已关闭".to_string());
+            } else if let Some(next) = self.shared.lock().unwrap().next_check_at {
+                let rem = next
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_secs();
+                parts.push(fmt_next_check(rem));
+            }
+            parts.join(" · ")
+        };
+        let limit_secs = self
+            .shared
+            .lock()
+            .unwrap()
+            .star_rate_limited_until
+            .and_then(|until| {
+                let now = std::time::Instant::now();
+                (until > now).then(|| (until - now).as_secs().max(1))
+            });
+        let top = ui.max_rect().top() - 4.0;
+        ui.painter().hline(
+            ui.max_rect().x_range(),
+            top,
+            egui::Stroke::new(1.0, pal.border),
+        );
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let (dot_rect, _) =
+                ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+            ui.painter().circle_filled(dot_rect.center(), 3.5, color);
+            ui.label(egui::RichText::new(text).size(12.0).color(pal.text));
+            if !active {
+                if let Some(rem) = limit_secs {
+                    ui.label(egui::RichText::new("·").size(12.0).color(pal.muted));
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "GitHub API 限流中，约 {} 分钟后恢复",
+                            rem.div_ceil(60)
+                        ))
+                        .size(11.0)
+                        .color(pal.warn),
+                    );
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(egui::RichText::new(right_text).size(11.0).color(pal.muted));
+                if active {
+                    ui.add_space(6.0);
+                    let (bar_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(170.0, 6.0), egui::Sense::hover());
+                    let painter = ui.painter();
+                    painter.rect_filled(bar_rect, 3, pal.border);
+                    if let Some(f) = frac {
+                        if f > 0.0 {
+                            let w = (bar_rect.width() * f).max(6.0);
+                            painter.rect_filled(
+                                egui::Rect::from_min_size(
+                                    bar_rect.min,
+                                    egui::vec2(w, bar_rect.height()),
+                                ),
+                                3,
+                                pal.accent,
+                            );
+                        }
+                    } else {
+                        let t = ui.input(|i| i.time) as f32;
+                        let phase = (t * 0.55).fract();
+                        let seg = bar_rect.width() * 0.28;
+                        let x = bar_rect.left() - seg + (bar_rect.width() + seg) * phase;
+                        painter.with_clip_rect(bar_rect).rect_filled(
+                            egui::Rect::from_min_size(
+                                egui::pos2(x, bar_rect.top()),
+                                egui::vec2(seg, bar_rect.height()),
+                            ),
+                            3,
+                            pal.accent,
+                        );
+                        ui.ctx().request_repaint_after(Duration::from_millis(80));
+                    }
+                }
+            });
+        });
     }
 
     /// 改一个项目并落盘：原来 lock / find / save 三段代码散在好几处
@@ -1321,6 +1563,7 @@ impl App {
     }
 
     fn pump(&mut self, ctx: &egui::Context) {
+        handle_border_resize(ctx);
         if self
             .show_request
             .swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -1533,13 +1776,14 @@ impl eframe::App for App {
             0
         };
 
-        let (mut projects, busy, last_check, stars_progress) = {
+        let (mut projects, busy, stars_progress, check_progress, check_stage) = {
             let s = self.shared.lock().unwrap();
             (
                 s.projects.clone(),
                 s.busy,
-                s.last_check_at,
                 s.stars_progress,
+                s.check_progress,
+                s.check_stage.clone(),
             )
         };
         // 日志面板最多 500 条：只有真的多了日志才重建快照，然后借出去用完再放回
@@ -1578,10 +1822,27 @@ impl eframe::App for App {
             .frame(
                 egui::Frame::NONE
                     .fill(pal.window)
-                    .inner_margin(egui::Margin::symmetric(14, 8)),
+                    .inner_margin(egui::Margin::symmetric(12, 6)),
+            )
+            .show(ui, |ui| self.top_bar(ui, busy, &projects));
+
+        egui::Panel::bottom("statusbar")
+            .exact_size(26.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(pal.panel)
+                    .inner_margin(egui::Margin::symmetric(12, 4)),
             )
             .show(ui, |ui| {
-                self.top_bar(ui, busy, last_check, stars_progress, &projects)
+                self.bottom_status_bar(
+                    ui,
+                    &pal,
+                    &projects,
+                    busy,
+                    stars_progress,
+                    check_progress,
+                    &check_stage,
+                );
             });
 
         egui::Panel::left("list")
@@ -1643,23 +1904,18 @@ impl eframe::App for App {
                     });
                 });
                 ui.add_space(2.0);
-                let total_projects = projects.len();
-                let local_projects = projects.iter().filter(|p| p.local_ok).count();
-                let url_projects = total_projects - local_projects;
                 let active_kind = self.kind_filter;
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    for (v, label, count) in [
-                        (0u8, "全部", total_projects),
-                        (1, "本地", local_projects),
-                        (2, "URL", url_projects),
-                    ] {
-                        if argus_tab(ui, &format!("{label} {count}"), active_kind == v, &pal)
-                            .clicked()
-                        {
+                    let gap = 8.0;
+                    let tab_w = 42.0;
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for (v, label) in [(0u8, "全部"), (1, "本地"), (2, "URL")] {
+                        if argus_tab_fixed(ui, label, active_kind == v, &pal, tab_w).clicked() {
                             self.kind_filter = v;
                         }
                     }
+                    ui.add_space(10.0);
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let arrow = if self.draft.sort_desc { "↓" } else { "↑" };
                         let reserve = 30.0;
@@ -1988,12 +2244,7 @@ impl eframe::App for App {
                             );
                             // 行内文字不参与文本选择，否则悬停会变成 I 形光标
                             row.style_mut().interaction.selectable_labels = false;
-                            let dot = if p.is_checking() {
-                                pal.accent
-                            } else {
-                                p.state.color()
-                            };
-                            row.colored_label(dot, "●");
+                            project_status_icon(&mut row, p.state, p.is_checking(), &pal);
                             if p.pinned {
                                 row.label(egui::RichText::new("置顶").size(12.0).color(pal.warn));
                             }
@@ -2572,35 +2823,16 @@ fn fmt_remote_time(ts: &str) -> String {
     }
 }
 
-fn latest_persisted_check_secs(projects: &[Project]) -> Option<u64> {
-    let latest = projects
-        .iter()
-        .filter(|p| !p.last_check.trim().is_empty())
-        .max_by(|a, b| a.last_check.cmp(&b.last_check))?;
-    let t = chrono::NaiveDateTime::parse_from_str(latest.last_check.trim(), "%Y-%m-%d %H:%M:%S")
-        .ok()?;
-    let secs = chrono::Local::now()
-        .naive_local()
-        .signed_duration_since(t)
-        .num_seconds();
-    Some(secs.max(0) as u64)
-}
-
-fn fmt_ago(secs: u64) -> String {
-    if secs < 90 {
-        format!("{secs} 秒前检查")
-    } else if secs < 5400 {
-        format!("{} 分钟前检查", secs / 60)
-    } else {
-        format!("{} 小时前检查", secs / 3600)
+fn fmt_next_check(remaining_secs: u64) -> String {
+    if remaining_secs < 60 {
+        return "即将检查".to_string();
     }
-}
-
-fn fmt_wait(secs: u32) -> String {
-    if secs >= 7200 {
-        format!("约 {} 小时后再查", secs / 3600)
+    let now = chrono::Local::now();
+    let when = now + chrono::Duration::seconds(remaining_secs as i64);
+    if when.date_naive() == now.date_naive() {
+        format!("下次检查 {}", when.format("%H:%M"))
     } else {
-        format!("约 {} 分后再查", secs / 60)
+        format!("下次检查 {}", when.format("%m-%d %H:%M"))
     }
 }
 
@@ -2780,6 +3012,138 @@ fn remote_time_shows_today_instead_of_zero_days() {
         .to_string();
     assert!(fmt_remote_time(&yesterday).contains("1 天前"));
     assert_eq!(fmt_remote_time("bad"), "bad");
+}
+
+#[test]
+fn next_check_formats_soon_and_clock_time() {
+    assert_eq!(fmt_next_check(30), "即将检查");
+    let text = fmt_next_check(3600);
+    assert!(text.starts_with("下次检查 "));
+}
+
+fn handle_border_resize(ctx: &egui::Context) {
+    if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+        return;
+    }
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+        return;
+    };
+    let rect = ctx.content_rect();
+    let b = 5.0;
+    let left = pos.x <= rect.left() + b;
+    let right = pos.x >= rect.right() - b;
+    let top = pos.y <= rect.top() + b;
+    let bottom = pos.y >= rect.bottom() - b;
+    let hit = match (left, right, top, bottom) {
+        (true, _, true, _) => Some((
+            egui::ResizeDirection::NorthWest,
+            egui::CursorIcon::ResizeNwSe,
+        )),
+        (_, true, true, _) => Some((
+            egui::ResizeDirection::NorthEast,
+            egui::CursorIcon::ResizeNeSw,
+        )),
+        (true, _, _, true) => Some((
+            egui::ResizeDirection::SouthWest,
+            egui::CursorIcon::ResizeNeSw,
+        )),
+        (_, true, _, true) => Some((
+            egui::ResizeDirection::SouthEast,
+            egui::CursorIcon::ResizeNwSe,
+        )),
+        (true, _, _, _) => Some((
+            egui::ResizeDirection::West,
+            egui::CursorIcon::ResizeHorizontal,
+        )),
+        (_, true, _, _) => Some((
+            egui::ResizeDirection::East,
+            egui::CursorIcon::ResizeHorizontal,
+        )),
+        (_, _, true, _) => Some((
+            egui::ResizeDirection::North,
+            egui::CursorIcon::ResizeVertical,
+        )),
+        (_, _, _, true) => Some((
+            egui::ResizeDirection::South,
+            egui::CursorIcon::ResizeVertical,
+        )),
+        _ => None,
+    };
+    if let Some((dir, cursor)) = hit {
+        ctx.set_cursor_icon(cursor);
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TitleButton {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+fn title_button(ui: &mut egui::Ui, kind: TitleButton, pal: &ArgusPalette) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(34.0, 28.0), egui::Sense::click());
+    let hovered = resp.hovered();
+    let is_close = matches!(kind, TitleButton::Close);
+    let bg = if hovered && is_close {
+        egui::Color32::from_rgb(196, 43, 28)
+    } else if hovered {
+        pal.hover
+    } else {
+        pal.window
+    };
+    if hovered {
+        ui.painter()
+            .rect_filled(rect.shrink2(egui::vec2(1.0, 2.0)), 4, bg);
+    }
+    let color = if hovered && is_close {
+        egui::Color32::WHITE
+    } else {
+        pal.text
+    };
+    let c = rect.center();
+    let stroke = egui::Stroke::new(1.3, color);
+    let painter = ui.painter();
+    match kind {
+        TitleButton::Minimize => {
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - 5.0, c.y + 1.0),
+                    egui::pos2(c.x + 5.0, c.y + 1.0),
+                ],
+                stroke,
+            );
+        }
+        TitleButton::Maximize => {
+            let r = egui::Rect::from_center_size(c, egui::vec2(10.0, 10.0));
+            painter.rect_stroke(r, 0, stroke, egui::StrokeKind::Inside);
+        }
+        TitleButton::Restore => {
+            let back =
+                egui::Rect::from_min_size(egui::pos2(c.x - 2.0, c.y - 5.0), egui::vec2(7.0, 7.0));
+            let front =
+                egui::Rect::from_min_size(egui::pos2(c.x - 5.0, c.y - 2.0), egui::vec2(7.0, 7.0));
+            painter.rect_stroke(back, 0, stroke, egui::StrokeKind::Inside);
+            painter.rect_filled(front, 0, bg);
+            painter.rect_stroke(front, 0, stroke, egui::StrokeKind::Inside);
+        }
+        TitleButton::Close => {
+            let d = 4.5;
+            painter.line_segment(
+                [egui::pos2(c.x - d, c.y - d), egui::pos2(c.x + d, c.y + d)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x - d, c.y + d), egui::pos2(c.x + d, c.y - d)],
+                stroke,
+            );
+        }
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn busy_button(

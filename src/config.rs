@@ -1,6 +1,10 @@
 use crate::model::{Project, Settings};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Mutex;
+
+/// 后台任务和界面可能同时落盘，串行化写入避免临时文件互相覆盖
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn data_dir() -> PathBuf {
     let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
@@ -116,6 +120,7 @@ pub fn read_from(path: &std::path::Path) -> anyhow::Result<Config> {
 }
 
 fn write_to(path: &std::path::Path, cfg: &Config) -> anyhow::Result<()> {
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let shape = FileShape {
         settings: cfg.settings.clone(),
         projects: cfg.projects.clone(),

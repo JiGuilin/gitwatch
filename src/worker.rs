@@ -310,6 +310,12 @@ fn check_batch(
             .unwrap_or_else(|| check_one(settings, p));
         apply_result(store, p.id, &res);
         set_activity(store, p.id, "");
+        {
+            let mut s = store.lock().unwrap();
+            if let Some((done, total)) = s.check_progress {
+                s.check_progress = Some(((done + 1).min(total), total));
+            }
+        }
         ctx.request_repaint();
     });
 }
@@ -383,6 +389,12 @@ pub fn check_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
     let probes = if probe_targets.is_empty() {
         std::collections::HashMap::new()
     } else {
+        {
+            let mut s = store.lock().unwrap();
+            s.check_progress = None;
+            s.check_stage = "正在探测远程状态…".to_string();
+        }
+        ctx.request_repaint();
         crate::probe::probe_github(&settings, &probe_targets, workers.clamp(4, 16))
     };
     if !probe_targets.is_empty() {
@@ -398,6 +410,12 @@ pub fn check_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
         );
     }
 
+    {
+        let mut s = store.lock().unwrap();
+        s.check_progress = Some((0, total));
+        s.check_stage = "正在检查项目…".to_string();
+    }
+    ctx.request_repaint();
     check_batch(store, ctx, &settings, &targets, workers, Some(&probes));
 
     // 只有部分项目失败时（多半是网络抖动）各重试一次；整体失败就不重试，省得等双倍超时
@@ -420,6 +438,11 @@ pub fn check_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
                 ),
             );
         }
+        {
+            let mut s = store.lock().unwrap();
+            s.check_progress = Some((0, retry.len()));
+            s.check_stage = "正在重试失败项目…".to_string();
+        }
         ctx.request_repaint();
         let retry_workers = workers.min(retry.len()).max(1);
         check_batch(store, ctx, &settings, &retry, retry_workers, None);
@@ -432,6 +455,8 @@ pub fn check_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
 /// 汇总：写回提醒标记、记日志、攒 toast（通知去重：HEAD 或错误文本没变就不弹）
 fn finish_check(store: &Store, ctx: &egui::Context, settings: &Settings, total: usize) {
     let mut s = store.lock().unwrap();
+    s.check_progress = None;
+    s.check_stage.clear();
     s.last_check_at = Some(Instant::now());
     let list: Vec<Target> = s
         .projects
@@ -2002,6 +2027,7 @@ pub fn spawn(store: Store, ctx: egui::Context, saver: Saver) -> mpsc::Sender<Cmd
             match rx.recv_timeout(tick) {
                 Ok(cmd) => {
                     let tracked = is_tracked_cmd(&cmd);
+                    let mut finish_here = tracked;
                     let mut reschedule = false;
                     match cmd {
                         Cmd::CheckAll => {
@@ -2015,22 +2041,70 @@ pub fn spawn(store: Store, ctx: egui::Context, saver: Saver) -> mpsc::Sender<Cmd
                         Cmd::CloneRemote(id) => clone_one(&store, &ctx, &saver, id),
                         Cmd::DeleteLocal(id) => delete_local_one(&store, &ctx, &saver, id),
                         Cmd::DeleteMany(ids) => delete_many(&store, &ctx, &saver, ids),
-                        Cmd::LoadStars(id) => stars_one(&store, &ctx, &saver, id, false),
-                        Cmd::RefreshStars(id) => stars_one(&store, &ctx, &saver, id, true),
-                        Cmd::LoadStarsAll => stars_all(&store, &ctx, &saver),
-                        Cmd::ResetToRemote(id) => reset_to_remote(&store, &ctx, &saver, id),
-                        Cmd::LoadReleases => load_releases(&store, &ctx, &saver),
-                        Cmd::LoadProjectReleases(id) => {
-                            load_project_releases(&store, &ctx, &saver, id)
+                        Cmd::LoadStars(id) => {
+                            let (store, ctx, saver) = (store.clone(), ctx.clone(), saver.clone());
+                            std::thread::spawn(move || {
+                                stars_one(&store, &ctx, &saver, id, false);
+                            });
                         }
-                        Cmd::LoadLog(id) | Cmd::RefreshLog(id) => load_log(&store, &ctx, id),
-                        Cmd::Translate(text) => translate_one(&store, &ctx, text),
+                        Cmd::RefreshStars(id) => {
+                            let (store, ctx, saver) = (store.clone(), ctx.clone(), saver.clone());
+                            std::thread::spawn(move || {
+                                stars_one(&store, &ctx, &saver, id, true);
+                                store.lock().unwrap().finish_busy();
+                                ctx.request_repaint();
+                            });
+                            finish_here = false;
+                        }
+                        Cmd::LoadStarsAll => {
+                            let (store, ctx, saver) = (store.clone(), ctx.clone(), saver.clone());
+                            std::thread::spawn(move || {
+                                stars_all(&store, &ctx, &saver);
+                            });
+                        }
+                        Cmd::ResetToRemote(id) => reset_to_remote(&store, &ctx, &saver, id),
+                        Cmd::LoadReleases => {
+                            let (store, ctx, saver) = (store.clone(), ctx.clone(), saver.clone());
+                            std::thread::spawn(move || {
+                                load_releases(&store, &ctx, &saver);
+                                store.lock().unwrap().finish_busy();
+                                ctx.request_repaint();
+                            });
+                            finish_here = false;
+                        }
+                        Cmd::LoadProjectReleases(id) => {
+                            let (store, ctx, saver) = (store.clone(), ctx.clone(), saver.clone());
+                            std::thread::spawn(move || {
+                                load_project_releases(&store, &ctx, &saver, id);
+                                store.lock().unwrap().finish_busy();
+                                ctx.request_repaint();
+                            });
+                            finish_here = false;
+                        }
+                        Cmd::LoadLog(id) | Cmd::RefreshLog(id) => {
+                            let (store, ctx) = (store.clone(), ctx.clone());
+                            let finish = tracked;
+                            std::thread::spawn(move || {
+                                load_log(&store, &ctx, id);
+                                if finish {
+                                    store.lock().unwrap().finish_busy();
+                                    ctx.request_repaint();
+                                }
+                            });
+                            finish_here = false;
+                        }
+                        Cmd::Translate(text) => {
+                            let (store, ctx) = (store.clone(), ctx.clone());
+                            std::thread::spawn(move || {
+                                translate_one(&store, &ctx, text);
+                            });
+                        }
                         Cmd::Reschedule => {
                             deadline = next_deadline(&store);
                         }
                         Cmd::Shutdown => break,
                     }
-                    if tracked {
+                    if finish_here && tracked {
                         store.lock().unwrap().finish_busy();
                         ctx.request_repaint();
                     }
@@ -2056,15 +2130,15 @@ pub fn spawn(store: Store, ctx: egui::Context, saver: Saver) -> mpsc::Sender<Cmd
 }
 
 fn next_deadline(store: &Store) -> Instant {
-    let minutes = {
-        let s = store.lock().unwrap();
-        s.settings.interval_minutes
-    };
-    if minutes == 0 {
+    let mut s = store.lock().unwrap();
+    let minutes = s.settings.interval_minutes;
+    let deadline = if minutes == 0 {
         Instant::now() + Duration::from_secs(3600 * 24 * 365)
     } else {
         Instant::now() + Duration::from_secs(minutes as u64 * 60)
-    }
+    };
+    s.next_check_at = Some(deadline);
+    deadline
 }
 
 #[cfg(test)]
