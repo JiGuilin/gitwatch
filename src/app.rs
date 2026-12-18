@@ -1321,15 +1321,6 @@ impl App {
             }
             parts.join(" · ")
         };
-        let limit_secs = self
-            .shared
-            .lock()
-            .unwrap()
-            .star_rate_limited_until
-            .and_then(|until| {
-                let now = std::time::Instant::now();
-                (until > now).then(|| (until - now).as_secs().max(1))
-            });
         let top = ui.max_rect().top() - 4.0;
         ui.painter().hline(
             ui.max_rect().x_range(),
@@ -1342,19 +1333,6 @@ impl App {
                 ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
             ui.painter().circle_filled(dot_rect.center(), 3.5, color);
             ui.label(egui::RichText::new(text).size(12.0).color(pal.text));
-            if !active {
-                if let Some(rem) = limit_secs {
-                    ui.label(egui::RichText::new("·").size(12.0).color(pal.muted));
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "GitHub API 限流中，约 {} 分钟后恢复",
-                            rem.div_ceil(60)
-                        ))
-                        .size(11.0)
-                        .color(pal.warn),
-                    );
-                }
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(egui::RichText::new(right_text).size(11.0).color(pal.muted));
                 if active {
