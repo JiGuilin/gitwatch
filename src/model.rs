@@ -176,6 +176,8 @@ pub struct Settings {
     pub max_logs: usize,
     /// 日志面板自动滚动到最新一条（默认开）
     pub log_autoscroll: bool,
+    /// 下方运行日志面板高度（像素），拖动后记住
+    pub log_panel_h: f32,
     pub repos_dir: String,
     pub auto_clone_on_add: bool,
     pub scan_depth: u32,
@@ -220,6 +222,7 @@ impl Default for Settings {
             theme_mode: 0,
             max_logs: 2000,
             log_autoscroll: true,
+            log_panel_h: 130.0,
             repos_dir: String::new(),
             auto_clone_on_add: false,
             scan_depth: 3,
@@ -432,8 +435,14 @@ pub struct Shared {
     pub last_check_at: Option<Instant>,
     /// Star 补齐进度（已完成, 总数）；None = 没在跑
     pub stars_progress: Option<(usize, usize)>,
+    /// Star API 触发限流后的全局暂停截止时间
+    pub star_rate_limited_until: Option<Instant>,
     /// 已读取的发布列表（仅运行时）
     pub releases: Vec<ReleaseInfo>,
+    /// GitWatch 发布列表读取失败的原因
+    pub releases_error: String,
+    /// 各项目版本列表读取失败的原因（项目 id -> 错误）
+    pub release_errors: std::collections::HashMap<u64, String>,
     /// 每写一条日志加一：日志环形缓冲满员后长度不再变化，界面靠它判断要不要重建快照
     pub logs_seq: u64,
     /// 提交信息的译文缓存（原文 -> 中文）

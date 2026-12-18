@@ -143,6 +143,7 @@ fn selftest() -> anyhow::Result<()> {
         settings: cfg.settings.clone(),
         projects: cfg.projects.clone(),
         next_id,
+        star_rate_limited_until: cfg.star_rate_limited_until,
     })?;
     println!("配置回写   : OK");
     println!("自检完成");
@@ -281,10 +282,13 @@ fn headless_check() -> anyhow::Result<()> {
         busy_count: 0,
         last_check_at: None,
         stars_progress: None,
+        star_rate_limited_until: worker::star_limit_from_epoch(cfg.star_rate_limited_until),
         logs_seq: 0,
         translations: Default::default(),
         translating: Default::default(),
         releases: Vec::new(),
+        releases_error: String::new(),
+        release_errors: Default::default(),
     };
     let mut changed = 0;
     println!(

@@ -29,6 +29,8 @@ pub struct Config {
     pub settings: Settings,
     pub projects: Vec<Project>,
     pub next_id: u64,
+    /// Star API 限流截止时间（Unix 秒）；0 = 未限流
+    pub star_rate_limited_until: u64,
 }
 
 impl Default for Config {
@@ -41,6 +43,7 @@ impl Default for Config {
             settings,
             projects: Vec::new(),
             next_id: 1,
+            star_rate_limited_until: 0,
         }
     }
 }
@@ -53,6 +56,8 @@ struct FileShape {
     projects: Vec<Project>,
     #[serde(default)]
     next_id: u64,
+    #[serde(default)]
+    star_rate_limited_until: u64,
 }
 
 pub fn load() -> Config {
@@ -64,6 +69,7 @@ pub fn load() -> Config {
                     settings: f.settings,
                     projects: f.projects,
                     next_id: f.next_id,
+                    star_rate_limited_until: f.star_rate_limited_until,
                 };
                 if c.next_id == 0 {
                     c.next_id = c.projects.iter().map(|p| p.id).max().unwrap_or(0) + 1;
@@ -105,6 +111,7 @@ pub fn read_from(path: &std::path::Path) -> anyhow::Result<Config> {
         settings: f.settings,
         projects: f.projects,
         next_id,
+        star_rate_limited_until: f.star_rate_limited_until,
     })
 }
 
@@ -113,6 +120,7 @@ fn write_to(path: &std::path::Path, cfg: &Config) -> anyhow::Result<()> {
         settings: cfg.settings.clone(),
         projects: cfg.projects.clone(),
         next_id: cfg.next_id,
+        star_rate_limited_until: cfg.star_rate_limited_until,
     };
     let txt = serde_json::to_string_pretty(&shape)?;
     let tmp = path.with_extension("json.tmp");
@@ -137,6 +145,7 @@ mod tests {
         let path = dir.join("config.json");
         let cfg = Config {
             next_id: 7,
+            star_rate_limited_until: 1_800_000_000,
             settings: Settings {
                 interval_minutes: 42,
                 ..Default::default()
@@ -151,6 +160,7 @@ mod tests {
         let back = read_from(&path).expect("read");
         assert_eq!(back.next_id, 7);
         assert_eq!(back.settings.interval_minutes, 42);
+        assert_eq!(back.star_rate_limited_until, 1_800_000_000);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -161,6 +171,7 @@ mod tests {
         fs::write(&path, r#"{"projects":[{"id":5,"name":"x"}],"next_id":0}"#).expect("seed");
         let cfg = read_from(&path).expect("read");
         assert_eq!(cfg.next_id, 6);
+        assert_eq!(cfg.star_rate_limited_until, 0);
         let _ = fs::remove_dir_all(&dir);
     }
 }

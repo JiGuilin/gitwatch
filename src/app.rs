@@ -471,6 +471,7 @@ impl App {
     ) -> Self {
         install_fonts(&cc.egui_ctx, &cfg.settings.font_path);
         let draft = cfg.settings.clone();
+        let star_limit = worker::star_limit_from_epoch(cfg.star_rate_limited_until);
         let shared: worker::Store = Arc::new(Mutex::new(Shared {
             settings: cfg.settings,
             projects: cfg.projects,
@@ -480,22 +481,30 @@ impl App {
             busy_count: 0,
             last_check_at: None,
             stars_progress: None,
+            star_rate_limited_until: star_limit,
             logs_seq: 0,
             translations: Default::default(),
             translating: Default::default(),
             releases: Vec::new(),
+            releases_error: String::new(),
+            release_errors: Default::default(),
         }));
         let store_for_save = shared.clone();
         let saver: worker::Saver = Arc::new(move || {
-            let (settings, projects) = {
+            let (settings, projects, star_rate_limited_until) = {
                 let s = store_for_save.lock().unwrap();
-                (s.settings.clone(), s.projects.clone())
+                (
+                    s.settings.clone(),
+                    s.projects.clone(),
+                    worker::star_limit_epoch(&s),
+                )
             };
             let next_id = projects.iter().map(|p| p.id).max().unwrap_or(0) + 1;
             let _ = config::save(&config::Config {
                 settings,
                 projects,
                 next_id,
+                star_rate_limited_until,
             });
         });
         let tx = worker::spawn(shared.clone(), cc.egui_ctx.clone(), saver);
@@ -610,15 +619,20 @@ impl App {
     }
 
     fn save_now(&self) {
-        let (settings, projects) = {
+        let (settings, projects, star_rate_limited_until) = {
             let s = self.shared.lock().unwrap();
-            (s.settings.clone(), s.projects.clone())
+            (
+                s.settings.clone(),
+                s.projects.clone(),
+                worker::star_limit_epoch(&s),
+            )
         };
         let next_id = projects.iter().map(|p| p.id).max().unwrap_or(0) + 1;
         let _ = config::save(&config::Config {
             settings,
             projects,
             next_id,
+            star_rate_limited_until,
         });
     }
 
@@ -1003,16 +1017,7 @@ impl App {
                         );
                     }
                     DetailField::RemoteCommit => {
-                        let days = days_since(&p.remote_time);
-                        kv_value(
-                            ui,
-                            pal,
-                            if days >= 0 {
-                                format!("{}（{} 天前）", p.remote_time, days)
-                            } else {
-                                p.remote_time.clone()
-                            },
-                        );
+                        kv_value(ui, pal, fmt_remote_time(&p.remote_time));
                     }
                     DetailField::LastUpdate => kv_value(ui, pal, p.last_update.clone()),
                     DetailField::LastCheck => kv_value(
@@ -1136,7 +1141,7 @@ impl App {
                     }
                 }
                 if busy_button(ui, busy, !busy, "立即检查").clicked() {
-                    self.send_action(Cmd::CheckAll);
+                    self.manual_check_all();
                 }
                 if ui.button("＋ 添加项目").clicked() {
                     self.show_add = true;
@@ -1164,6 +1169,12 @@ impl App {
         if self.tx.send(cmd).is_err() {
             self.shared.lock().unwrap().finish_busy();
         }
+    }
+
+    /// 手动检查全部：除了检查仓库更新，也顺带补齐缺失或过期的 Star
+    fn manual_check_all(&mut self) {
+        self.send_action(Cmd::CheckAll);
+        let _ = self.tx.send(Cmd::LoadStarsAll);
     }
 
     fn project_visible(&self, p: &Project, f: &str) -> bool {
@@ -1400,7 +1411,7 @@ impl App {
                 crate::tray::Action::CheckNow => {
                     let busy = self.shared.lock().unwrap().busy;
                     if !busy {
-                        self.send_action(Cmd::CheckAll);
+                        self.manual_check_all();
                     }
                 }
                 crate::tray::Action::Quit => {
@@ -1509,7 +1520,7 @@ impl eframe::App for App {
             }
         }
         if !is_busy && ctx.input(|i| i.key_pressed(egui::Key::F5)) {
-            self.send_action(Cmd::CheckAll);
+            self.manual_check_all();
         }
         if ctrl && ctx.input(|i| i.key_pressed(egui::Key::F)) {
             self.focus_filter = true;
@@ -1651,8 +1662,7 @@ impl eframe::App for App {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let arrow = if self.draft.sort_desc { "↓" } else { "↑" };
-                        let sort_btn = format!("排序{arrow}");
-                        let reserve = text_width(ui, &sort_btn, 13.0) + 24.0;
+                        let reserve = 30.0;
                         let combo_w = (ui.available_width() - reserve).clamp(72.0, 104.0);
                         let sort_combo = egui::ComboBox::from_id_salt("sort_mode")
                             .selected_text(sort_label(self.draft.sort_mode))
@@ -1671,7 +1681,7 @@ impl eframe::App for App {
                             });
                         sort_combo.response.on_hover_text("列表排序方式");
                         if ui
-                            .button(sort_btn)
+                            .add(egui::Button::new(arrow).min_size(egui::vec2(24.0, 0.0)))
                             .on_hover_text(if self.draft.sort_desc {
                                 "当前降序（新的 / 大的在前），点击切成升序"
                             } else {
@@ -1748,7 +1758,10 @@ impl eframe::App for App {
                         if busy_button(ui, busy, !busy, "检查").clicked() {
                             let ids = self.multi.clone();
                             if !ids.is_empty() {
-                                self.send_action(Cmd::CheckMany(ids));
+                                self.send_action(Cmd::CheckMany(ids.clone()));
+                                for id in ids {
+                                    let _ = self.tx.send(Cmd::LoadStars(id));
+                                }
                             }
                         }
                         if ui
@@ -2045,9 +2058,9 @@ impl eframe::App for App {
                     });
             });
 
-        egui::Panel::bottom("logs")
+        let log_panel = egui::Panel::bottom("logs")
             .resizable(true)
-            .default_size(130.0)
+            .default_size(self.draft.log_panel_h.clamp(70.0, 900.0))
             .frame(
                 egui::Frame::NONE
                     .fill(pal.panel)
@@ -2153,12 +2166,15 @@ impl eframe::App for App {
                     }
                 });
             });
+        let log_h = log_panel.response.rect.height();
+        if !ctx.input(|i| i.pointer.any_down()) && (self.draft.log_panel_h - log_h).abs() > 1.0 {
+            self.draft.log_panel_h = log_h.clamp(70.0, 900.0);
+        }
 
         if self.last_selected != self.selected {
             self.last_selected = self.selected;
             if let Some(id) = self.selected {
                 let _ = self.tx.send(Cmd::LoadLog(id));
-                let _ = self.tx.send(Cmd::LoadStars(id));
             }
         }
 
@@ -2245,11 +2261,11 @@ impl eframe::App for App {
                         );
                         ui.add_space(2.0);
                     }
-                    let mut detail_fields = vec![
-                        DetailField::Type,
-                        DetailField::Url,
-                        DetailField::Star,
-                    ];
+                    let is_svn = matches!(p.kind, RepoKind::Svn);
+                    let mut detail_fields = vec![DetailField::Type, DetailField::Url];
+                    if !is_svn {
+                        detail_fields.push(DetailField::Star);
+                    }
                     if !p.path.is_empty() {
                         detail_fields.push(DetailField::Path);
                     }
@@ -2257,9 +2273,13 @@ impl eframe::App for App {
                         DetailField::Branch,
                         DetailField::Schedule,
                         DetailField::Meta,
-                        DetailField::Releases,
-                        DetailField::BehindAhead,
                     ]);
+                    if !is_svn {
+                        detail_fields.push(DetailField::Releases);
+                    }
+                    if p.behind != 0 || p.ahead != 0 {
+                        detail_fields.push(DetailField::BehindAhead);
+                    }
                     if p.ahead > 0 {
                         detail_fields.push(DetailField::Divergence);
                     }
@@ -2300,6 +2320,7 @@ impl eframe::App for App {
                     ui.horizontal_wrapped(|ui| {
                         if busy_button(ui, busy, !busy, "检查此项目").clicked() {
                             self.send_action(Cmd::CheckOne(p.id));
+                            let _ = self.tx.send(Cmd::LoadStars(p.id));
                         }
                         if ui
                             .button(if p.pinned { "取消置顶" } else { "置顶" })
@@ -2509,6 +2530,13 @@ fn sort_projects(list: &mut [Project], mode: u8, desc: bool) {
     }
     let key = |a: &Project, b: &Project| -> std::cmp::Ordering {
         match mode {
+            0 => {
+                if desc {
+                    b.id.cmp(&a.id)
+                } else {
+                    a.id.cmp(&b.id)
+                }
+            }
             1 => cmp_text_opt(&a.name, &b.name, desc),
             2 => cmp_text_opt(&a.remote_time, &b.remote_time, desc),
             3 => cmp_opt(
@@ -2530,6 +2558,17 @@ fn days_since(ts: &str) -> i64 {
     match chrono::NaiveDateTime::parse_from_str(ts.trim(), "%Y-%m-%d %H:%M") {
         Ok(t) => (chrono::Local::now().naive_local() - t).num_days(),
         Err(_) => -1,
+    }
+}
+
+fn fmt_remote_time(ts: &str) -> String {
+    let days = days_since(ts);
+    if days > 0 {
+        format!("{}（{} 天前）", ts, days)
+    } else if days == 0 {
+        format!("{}（今天）", ts)
+    } else {
+        ts.to_string()
     }
 }
 
@@ -2701,6 +2740,46 @@ fn pull_is_enabled_only_for_local_behind_or_diverged() {
     p.local_ok = false;
     p.state = CheckState::Behind;
     assert!(!p.can_pull());
+}
+
+#[test]
+fn sort_by_added_order_uses_id_and_honors_direction() {
+    let mut list = vec![
+        Project {
+            id: 145,
+            ..Default::default()
+        },
+        Project {
+            id: 139,
+            ..Default::default()
+        },
+        Project {
+            id: 140,
+            ..Default::default()
+        },
+    ];
+    sort_projects(&mut list, 0, false);
+    assert_eq!(
+        list.iter().map(|p| p.id).collect::<Vec<_>>(),
+        vec![139, 140, 145]
+    );
+    sort_projects(&mut list, 0, true);
+    assert_eq!(
+        list.iter().map(|p| p.id).collect::<Vec<_>>(),
+        vec![145, 140, 139]
+    );
+}
+
+#[test]
+fn remote_time_shows_today_instead_of_zero_days() {
+    let now = chrono::Local::now();
+    let today = now.format("%Y-%m-%d %H:%M").to_string();
+    assert!(fmt_remote_time(&today).ends_with("（今天）"));
+    let yesterday = (now - chrono::Duration::days(1))
+        .format("%Y-%m-%d %H:%M")
+        .to_string();
+    assert!(fmt_remote_time(&yesterday).contains("1 天前"));
+    assert_eq!(fmt_remote_time("bad"), "bad");
 }
 
 fn busy_button(
@@ -3299,11 +3378,12 @@ impl App {
         settings_grid("set_data").show(ui, |ui| {
             ui.label("Star 数");
             ui.horizontal(|ui| {
-                if busy_button(ui, busy, !busy, "补齐所有项目")
+                let stars_running = self.shared.lock().unwrap().stars_progress.is_some();
+                if busy_button(ui, busy, !busy && !stars_running, "补齐所有项目")
                     .on_hover_text("只查没有值或超过 6 小时的项目，已有值的不重复请求")
                     .clicked()
                 {
-                    self.send_action(Cmd::LoadStarsAll);
+                    let _ = self.tx.send(Cmd::LoadStarsAll);
                 }
                 settings_hint(ui, "进度见顶部状态栏与运行日志");
             });
@@ -3313,10 +3393,15 @@ impl App {
                 if ui.button("导出…").clicked() {
                     if let Some(path) = pick_save_path("导出 GitWatch 配置", "gitwatch-config.json")
                     {
+                        let star_rate_limited_until = {
+                            let s = self.shared.lock().unwrap();
+                            worker::star_limit_epoch(&s)
+                        };
                         let cfg = config::Config {
                             settings: self.draft.clone(),
                             projects: self.shared.lock().unwrap().projects.clone(),
                             next_id: 0,
+                            star_rate_limited_until,
                         };
                         match config::export_to(&path, &cfg) {
                             Ok(()) => self.log(
@@ -3447,6 +3532,7 @@ impl App {
                 self.draft.win_y = d.win_y;
                 self.draft.font_path = d.font_path;
                 self.draft.log_autoscroll = d.log_autoscroll;
+                self.draft.log_panel_h = d.log_panel_h;
                 self.draft.max_logs = d.max_logs;
                 self.draft.translate_logs = d.translate_logs;
                 self.draft.translate_key = d.translate_key.clone();
@@ -3479,11 +3565,16 @@ impl App {
         if !self.show_project_releases {
             return;
         }
-        let data = {
+        let selected_id = self.selected;
+        let (data, release_err) = {
             let s = self.shared.lock().unwrap();
-            self.selected
+            let data = selected_id
                 .and_then(|id| s.projects.iter().find(|p| p.id == id))
-                .map(|p| (p.name.clone(), p.url.clone(), p.releases.clone()))
+                .map(|p| (p.name.clone(), p.url.clone(), p.releases.clone()));
+            let err = selected_id
+                .and_then(|id| s.release_errors.get(&id).cloned())
+                .unwrap_or_default();
+            (data, err)
         };
         let Some((name, url, releases)) = data else {
             self.show_project_releases = false;
@@ -3512,7 +3603,13 @@ impl App {
                 });
                 ui.separator();
                 if releases.is_empty() {
-                    settings_hint(ui, "还没有数据，点「刷新」读一次");
+                    if busy {
+                        settings_hint(ui, "正在读取版本列表…");
+                    } else if !release_err.is_empty() {
+                        settings_hint(ui, format!("读取失败：{release_err}"));
+                    } else {
+                        settings_hint(ui, "还没有数据，点「刷新」读一次");
+                    }
                     return;
                 }
                 egui::ScrollArea::vertical()
@@ -3621,9 +3718,9 @@ impl App {
         if !self.show_releases {
             return;
         }
-        let (releases, busy) = {
+        let (releases, busy, releases_error) = {
             let s = self.shared.lock().unwrap();
-            (s.releases.clone(), s.busy)
+            (s.releases.clone(), s.busy, s.releases_error.clone())
         };
         let cur = env!("CARGO_PKG_VERSION");
         let mut open = true;
@@ -3647,7 +3744,13 @@ impl App {
                 });
                 ui.separator();
                 if releases.is_empty() {
-                    settings_hint(ui, "还没有数据，点「刷新」读一次 GitHub Releases");
+                    if busy {
+                        settings_hint(ui, "正在读取版本列表…");
+                    } else if !releases_error.is_empty() {
+                        settings_hint(ui, format!("读取失败：{releases_error}"));
+                    } else {
+                        settings_hint(ui, "还没有数据，点「刷新」读一次 GitHub Releases");
+                    }
                     return;
                 }
                 egui::ScrollArea::vertical()

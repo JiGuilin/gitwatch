@@ -2,7 +2,7 @@ use crate::git::{self, CheckResult};
 use crate::model::*;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub type Store = Arc<Mutex<Shared>>;
 pub type Saver = Arc<dyn Fn() + Send + Sync>;
@@ -931,8 +931,104 @@ fn parse_tags(v: &serde_json::Value) -> Vec<ReleaseInfo> {
         .collect()
 }
 
+fn tag_release_info(repo_url: &str, tag: &str) -> ReleaseInfo {
+    let mut url = String::new();
+    let mut page = String::new();
+    if let Some((host, segs)) = repo_parts(repo_url) {
+        let owner = segs.first().cloned().unwrap_or_default();
+        let repo = segs.get(1).cloned().unwrap_or_default();
+        match host.as_str() {
+            "github.com" | "www.github.com" => {
+                url = format!("https://github.com/{owner}/{repo}/archive/refs/tags/{tag}.zip");
+                page = format!("https://github.com/{owner}/{repo}/releases");
+            }
+            "gitee.com" | "www.gitee.com" => {
+                url = format!("https://gitee.com/{owner}/{repo}/repository/archive/{tag}.zip");
+                page = format!("https://gitee.com/{owner}/{repo}/releases");
+            }
+            "gitlab.com" | "www.gitlab.com" => {
+                let project = segs.join("/");
+                url = format!("https://gitlab.com/{project}/-/archive/{tag}/{repo}-{tag}.zip");
+                page = format!("https://gitlab.com/{project}/-/releases");
+            }
+            _ => {}
+        }
+    }
+    ReleaseInfo {
+        tag: tag.to_string(),
+        name: String::new(),
+        published: String::new(),
+        url,
+        size: 0,
+        prerelease: false,
+        page,
+        assets: Vec::new(),
+    }
+}
+
+fn parse_tag_lines<'a>(names: impl Iterator<Item = &'a str>, repo_url: &str) -> Vec<ReleaseInfo> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for raw in names {
+        let name = raw.trim();
+        if name.is_empty() || !seen.insert(name.to_string()) {
+            continue;
+        }
+        out.push(tag_release_info(repo_url, name));
+        if out.len() >= 30 {
+            break;
+        }
+    }
+    out
+}
+
+fn parse_remote_tag_output(stdout: &str, repo_url: &str) -> Vec<ReleaseInfo> {
+    let names = stdout.lines().filter_map(|line| {
+        let last = line.split_whitespace().last()?;
+        let tag = last.strip_prefix("refs/tags/")?;
+        (!tag.ends_with("^{}")).then_some(tag)
+    });
+    parse_tag_lines(names, repo_url)
+}
+
+/// GitHub API 限流时的兜底：从本地仓库或 git ls-remote 读标签，不消耗 API 限额
+fn git_tag_fallback(p: &Project, settings: &Settings) -> Result<Vec<ReleaseInfo>, String> {
+    let mut tags = Vec::new();
+    if p.local_ok && !p.path.trim().is_empty() {
+        let out = git::run_git(
+            Some(Path::new(&p.path)),
+            &git::git_args(
+                settings,
+                &[
+                    "for-each-ref",
+                    "--sort=-creatordate",
+                    "--format=%(refname:short)",
+                    "refs/tags",
+                ],
+            ),
+            Duration::from_secs(15),
+        );
+        if out.ok {
+            tags = parse_tag_lines(out.stdout.lines(), &p.url);
+        }
+    }
+    if tags.is_empty() && !p.url.trim().is_empty() {
+        let url = git::effective_url(&p.url, settings);
+        let out = git::run_git(
+            None,
+            &git::git_args(settings, &["ls-remote", "--tags", "--refs", url.as_str()]),
+            Duration::from_secs(20),
+        );
+        if !out.ok {
+            return Err(brief(&out.combined()));
+        }
+        tags = parse_remote_tag_output(&out.stdout, &p.url);
+    }
+    Ok(tags)
+}
+
 /// 读某个项目自己的发布列表（GitHub / Gitee / GitLab）
-pub fn load_project_releases(store: &Store, ctx: &egui::Context, id: u64) {
+pub fn load_project_releases(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
     let (p, settings) = {
         let s = store.lock().unwrap();
         (
@@ -952,17 +1048,49 @@ pub fn load_project_releases(store: &Store, ctx: &egui::Context, id: u64) {
     };
     let mut list = Vec::new();
     let mut err = String::new();
+    let mut api_rate_limited = false;
+    let mut used_git_tags = false;
     match fetch_json(&rel_api, &settings) {
         Ok(v) => list = parse_releases(&v),
-        Err(e) => err = e,
+        Err(e) => {
+            if is_star_rate_limit_error(&e) {
+                api_rate_limited = true;
+            }
+            err = e;
+        }
+    }
+    if list.is_empty() && !api_rate_limited {
+        match fetch_json(&tag_api, &settings) {
+            Ok(v) => list = parse_tags(&v),
+            Err(e) => {
+                if is_star_rate_limit_error(&e) {
+                    api_rate_limited = true;
+                }
+                if err.is_empty() {
+                    err = e;
+                }
+            }
+        }
     }
     if list.is_empty() {
-        if let Ok(v) = fetch_json(&tag_api, &settings) {
-            list = parse_tags(&v);
+        match git_tag_fallback(&p, &settings) {
+            Ok(tags) if !tags.is_empty() => {
+                list = tags;
+                used_git_tags = true;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                if err.is_empty() {
+                    err = e;
+                }
+            }
         }
     }
     {
         let mut s = store.lock().unwrap();
+        if api_rate_limited {
+            mark_star_rate_limited(&mut s);
+        }
         if let Some(pp) = s.projects.iter_mut().find(|x| x.id == id) {
             pp.releases = list.clone();
         }
@@ -972,14 +1100,32 @@ pub fn load_project_releases(store: &Store, ctx: &egui::Context, id: u64) {
             } else {
                 err
             };
+            s.release_errors.insert(id, why.clone());
             s.log(LogLevel::Warn, &p.name, format!("版本列表为空：{why}"));
         } else {
-            s.log(
-                LogLevel::Info,
-                &p.name,
-                format!("读取到 {} 个版本", list.len()),
-            );
+            s.release_errors.remove(&id);
+            if used_git_tags {
+                let why = if err.is_empty() {
+                    "版本 API 无数据".to_string()
+                } else {
+                    err
+                };
+                s.log(
+                    LogLevel::Info,
+                    &p.name,
+                    format!("已改读 Git 标签：{} 个版本（{why}）", list.len()),
+                );
+            } else {
+                s.log(
+                    LogLevel::Info,
+                    &p.name,
+                    format!("读取到 {} 个版本", list.len()),
+                );
+            }
         }
+    }
+    if api_rate_limited {
+        saver();
     }
     ctx.request_repaint();
 }
@@ -1120,7 +1266,25 @@ fn fetch_json(url: &str, s: &Settings) -> Result<serde_json::Value, String> {
     if !out.ok {
         return Err(brief(&out.combined()));
     }
-    serde_json::from_str(out.stdout.trim()).map_err(|_| brief(&out.stdout))
+    let v: serde_json::Value =
+        serde_json::from_str(out.stdout.trim()).map_err(|_| brief(&out.stdout))?;
+    if let Some(msg) = api_error_message(&v) {
+        return Err(brief(&msg));
+    }
+    Ok(v)
+}
+
+/// GitHub/Gitee/GitLab 在限流或鉴权失败时 HTTP 仍可能是 200/403 的 JSON 对象，
+/// curl 不带 -f 会当成成功，这里把顶层 message/error 识别成错误
+fn api_error_message(v: &serde_json::Value) -> Option<String> {
+    for key in ["message", "error"] {
+        if let Some(msg) = v.get(key).and_then(|x| x.as_str()) {
+            if !msg.trim().is_empty() {
+                return Some(msg.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// 附件优先级：只要 .exe，排除 ARM / 32 位，x64 最高分
@@ -1243,9 +1407,10 @@ fn parse_releases(v: &serde_json::Value) -> Vec<ReleaseInfo> {
 }
 
 /// 读 GitHub 上的发布列表；失败只在日志里留一条
-pub fn load_releases(store: &Store, ctx: &egui::Context) {
+pub fn load_releases(store: &Store, ctx: &egui::Context, saver: &Saver) {
     let settings = { store.lock().unwrap().settings.clone() };
     let result = fetch_json(RELEASES_API, &settings);
+    let mut rate_limited = false;
     {
         let mut s = store.lock().unwrap();
         match result {
@@ -1253,10 +1418,21 @@ pub fn load_releases(store: &Store, ctx: &egui::Context) {
                 let list = parse_releases(&v);
                 let n = list.len();
                 s.releases = list;
+                s.releases_error.clear();
                 s.log(LogLevel::Info, "版本", format!("已读取 {n} 个发布版本"));
             }
-            Err(e) => s.log(LogLevel::Warn, "版本", format!("读取发布列表失败: {e}")),
+            Err(e) => {
+                if is_star_rate_limit_error(&e) {
+                    mark_star_rate_limited(&mut s);
+                    rate_limited = true;
+                }
+                s.releases_error = e.clone();
+                s.log(LogLevel::Warn, "版本", format!("读取发布列表失败: {e}"));
+            }
         }
+    }
+    if rate_limited {
+        saver();
     }
     ctx.request_repaint();
 }
@@ -1275,6 +1451,8 @@ fn stars_cooled_down(ts: &str) -> bool {
 
 /// 批量补齐时失败后的冷却：GitHub 限额按小时重置，30 分钟内不再碰这批项目
 const STAR_FAIL_COOLDOWN_MIN: i64 = 30;
+/// 触发 API 限流后全局暂停 Star 请求的时间
+const STAR_RATE_LIMIT_COOLDOWN_SECS: u64 = 3600;
 
 /// 上次失败距今是否还在冷却内（minutes 由调用方决定：批量 30 分钟，手动 1 分钟）
 fn stars_failed_within(ts: &str, minutes: i64) -> bool {
@@ -1286,6 +1464,48 @@ fn stars_failed_within(ts: &str, minutes: i64) -> bool {
         .signed_duration_since(t)
         .num_minutes()
         < minutes
+}
+
+fn is_star_rate_limit_error(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    m.contains("rate limit") || m.contains("too many requests") || m.contains("429")
+}
+
+fn star_limit_remaining_secs(store: &Store) -> Option<u64> {
+    let s = store.lock().unwrap();
+    let until = s.star_rate_limited_until?;
+    let now = Instant::now();
+    (until > now).then(|| (until - now).as_secs().max(1))
+}
+
+/// 把配置里的限流截止时间（Unix 秒）转成运行时 Instant；已过期返回 None
+pub fn star_limit_from_epoch(epoch: u64) -> Option<Instant> {
+    if epoch == 0 {
+        return None;
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    (epoch > now).then(|| Instant::now() + Duration::from_secs(epoch - now))
+}
+
+/// 当前限流截止时间转 Unix 秒，写入 config.json
+pub fn star_limit_epoch(s: &Shared) -> u64 {
+    let Some(until) = s.star_rate_limited_until else {
+        return 0;
+    };
+    let now = Instant::now();
+    if until <= now {
+        return 0;
+    }
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+        .saturating_add((until - now).as_secs())
+}
+
+fn mark_star_rate_limited(s: &mut Shared) {
+    s.star_rate_limited_until =
+        Some(Instant::now() + Duration::from_secs(STAR_RATE_LIMIT_COOLDOWN_SECS));
 }
 
 fn brief(s: &str) -> String {
@@ -1311,7 +1531,7 @@ fn fetch_stars(project: &Project, s: &Settings) -> Result<u64, String> {
 }
 
 /// 用系统自带的 curl 读远程 Star 数；失败只在日志里留一条，不影响其它功能
-pub fn stars_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
+pub fn stars_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64, force: bool) {
     let (p, settings) = {
         let s = store.lock().unwrap();
         (
@@ -1323,7 +1543,21 @@ pub fn stars_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
     if star_api_url(&p.url).is_none() {
         return;
     }
-    if !p.stars_at.is_empty() && !stars_cooled_down(&p.stars_at) {
+    if let Some(rem) = star_limit_remaining_secs(store) {
+        if force {
+            let mut s = store.lock().unwrap();
+            s.log(
+                LogLevel::Info,
+                &p.name,
+                format!(
+                    "Star API 限流中，暂停刷新（约 {} 分钟后恢复）",
+                    rem.div_ceil(60)
+                ),
+            );
+        }
+        return;
+    }
+    if !force && !p.stars_at.is_empty() && !stars_cooled_down(&p.stars_at) {
         return;
     }
     // 手动刷新只挡 1 分钟，避免连点；批量才用长冷却
@@ -1354,7 +1588,16 @@ pub fn stars_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
                 if let Some(pp) = s.projects.iter_mut().find(|x| x.id == id) {
                     pp.stars_failed_at = stamp;
                 }
-                s.log(LogLevel::Warn, &p.name, format!("Star 数读取失败: {e}"));
+                if is_star_rate_limit_error(&e) {
+                    mark_star_rate_limited(&mut s);
+                    s.log(
+                        LogLevel::Warn,
+                        &p.name,
+                        format!("Star 数读取失败（触发限流，暂停 Star 刷新 60 分钟）: {e}"),
+                    );
+                } else {
+                    s.log(LogLevel::Warn, &p.name, format!("Star 数读取失败: {e}"));
+                }
             }
         }
     }
@@ -1387,6 +1630,18 @@ fn pick_star_targets(all: &[Project]) -> (Vec<Project>, usize) {
 }
 
 pub fn stars_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
+    if let Some(rem) = star_limit_remaining_secs(store) {
+        let mut s = store.lock().unwrap();
+        s.log(
+            LogLevel::Info,
+            "Star",
+            format!(
+                "Star API 限流中，暂停刷新（约 {} 分钟后恢复）",
+                rem.div_ceil(60)
+            ),
+        );
+        return;
+    }
     let all: Vec<Project> = {
         let s = store.lock().unwrap();
         s.projects.clone()
@@ -1416,13 +1671,20 @@ pub fn stars_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
     }
     ctx.request_repaint();
     // 并发跑，别让一轮 19 个项目把唯一的 worker 线程占满
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let done = AtomicUsize::new(0);
     let ok_n = AtomicUsize::new(0);
     let fail_n = AtomicUsize::new(0);
+    let limited_logged = AtomicBool::new(false);
     let settings = { store.lock().unwrap().settings.clone() };
     let workers = parallel_of(&settings).min(total.max(1));
     parallel_for(&todo, workers, |p| {
+        if star_limit_remaining_secs(store).is_some() {
+            let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
+            store.lock().unwrap().stars_progress = Some((finished, total));
+            ctx.request_repaint();
+            return;
+        }
         let result = fetch_stars(p, &settings);
         let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         {
@@ -1442,7 +1704,18 @@ pub fn stars_all(store: &Store, ctx: &egui::Context, saver: &Saver) {
                     if let Some(pp) = s.projects.iter_mut().find(|x| x.id == p.id) {
                         pp.stars_failed_at = stamp;
                     }
-                    s.log(LogLevel::Warn, &p.name, format!("Star 数读取失败: {e}"));
+                    if is_star_rate_limit_error(&e) {
+                        mark_star_rate_limited(&mut s);
+                        if !limited_logged.swap(true, Ordering::Relaxed) {
+                            s.log(
+                                LogLevel::Warn,
+                                &p.name,
+                                format!("Star 数读取失败（触发限流，本轮暂停）: {e}"),
+                            );
+                        }
+                    } else {
+                        s.log(LogLevel::Warn, &p.name, format!("Star 数读取失败: {e}"));
+                    }
                 }
             }
             let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1711,7 +1984,6 @@ fn is_tracked_cmd(cmd: &Cmd) -> bool {
             | Cmd::DeleteLocal(_)
             | Cmd::DeleteMany(_)
             | Cmd::RefreshStars(_)
-            | Cmd::LoadStarsAll
             | Cmd::ResetToRemote(_)
             | Cmd::LoadReleases
             | Cmd::LoadProjectReleases(_)
@@ -1743,13 +2015,14 @@ pub fn spawn(store: Store, ctx: egui::Context, saver: Saver) -> mpsc::Sender<Cmd
                         Cmd::CloneRemote(id) => clone_one(&store, &ctx, &saver, id),
                         Cmd::DeleteLocal(id) => delete_local_one(&store, &ctx, &saver, id),
                         Cmd::DeleteMany(ids) => delete_many(&store, &ctx, &saver, ids),
-                        Cmd::LoadStars(id) | Cmd::RefreshStars(id) => {
-                            stars_one(&store, &ctx, &saver, id)
-                        }
+                        Cmd::LoadStars(id) => stars_one(&store, &ctx, &saver, id, false),
+                        Cmd::RefreshStars(id) => stars_one(&store, &ctx, &saver, id, true),
                         Cmd::LoadStarsAll => stars_all(&store, &ctx, &saver),
                         Cmd::ResetToRemote(id) => reset_to_remote(&store, &ctx, &saver, id),
-                        Cmd::LoadReleases => load_releases(&store, &ctx),
-                        Cmd::LoadProjectReleases(id) => load_project_releases(&store, &ctx, id),
+                        Cmd::LoadReleases => load_releases(&store, &ctx, &saver),
+                        Cmd::LoadProjectReleases(id) => {
+                            load_project_releases(&store, &ctx, &saver, id)
+                        }
                         Cmd::LoadLog(id) | Cmd::RefreshLog(id) => load_log(&store, &ctx, id),
                         Cmd::Translate(text) => translate_one(&store, &ctx, text),
                         Cmd::Reschedule => {
@@ -2075,7 +2348,6 @@ mod tests {
             Cmd::DeleteLocal(1),
             Cmd::DeleteMany(vec![1, 2]),
             Cmd::RefreshStars(1),
-            Cmd::LoadStarsAll,
             Cmd::ResetToRemote(1),
             Cmd::LoadReleases,
             Cmd::LoadProjectReleases(1),
@@ -2086,7 +2358,37 @@ mod tests {
         }
         assert!(!is_tracked_cmd(&Cmd::LoadLog(1)));
         assert!(!is_tracked_cmd(&Cmd::LoadStars(1)));
+        assert!(!is_tracked_cmd(&Cmd::LoadStarsAll));
         assert!(!is_tracked_cmd(&Cmd::Reschedule));
+    }
+
+    #[test]
+    fn detects_star_rate_limit_errors() {
+        assert!(is_star_rate_limit_error(
+            r#"{\"message\":\"API rate limit exceeded for 104.218.233.172.\"}"#
+        ));
+        assert!(is_star_rate_limit_error("HTTP 429 Too Many Requests"));
+        assert!(!is_star_rate_limit_error("curl: (28) Operation timed out"));
+    }
+
+    #[test]
+    fn detects_api_error_json_and_parses_git_tags() {
+        let v = serde_json::json!({"message": "API rate limit exceeded for 1.2.3.4."});
+        assert!(api_error_message(&v)
+            .unwrap_or_default()
+            .contains("rate limit"));
+        assert!(api_error_message(&serde_json::json!([])).is_none());
+
+        let tags = parse_remote_tag_output(
+            "aaa\trefs/tags/v1.0\nbbb\trefs/tags/v1.1^{}\nccc\trefs/tags/v1.0\n",
+            "https://github.com/o/r.git",
+        );
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].tag, "v1.0");
+        assert_eq!(
+            tags[0].url,
+            "https://github.com/o/r/archive/refs/tags/v1.0.zip"
+        );
     }
 
     #[test]
