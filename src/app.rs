@@ -2309,7 +2309,7 @@ impl eframe::App for App {
                             self.save_project(p.id, |x| x.pinned = !x.pinned);
                         }
                         let can_update = p.local_ok;
-                        let can_clone = p.path.trim().is_empty() && !p.url.is_empty();
+                        let can_clone = !p.local_ok && !p.url.trim().is_empty();
                         // 只显示当下真能用的动作，别摆一排灰按钮
                         if can_update {
                             if primary_button(ui, !busy && p.can_pull(), "更新（git pull）")
@@ -2328,7 +2328,15 @@ impl eframe::App for App {
                         }
                         if can_clone
                             && busy_button(ui, busy, !busy, "克隆到本地")
-                                .on_hover_text("把这个 URL 跟踪项目克隆成本地工作副本")
+                                .on_hover_text(if p.path.trim().is_empty() {
+                                    "把这个 URL 跟踪项目克隆成本地工作副本"
+                                } else if p.has_local() {
+                                    "已有本地工作副本，无需克隆"
+                                } else if std::path::Path::new(p.path.trim()).exists() {
+                                    "当前本地目录不是有效仓库；会克隆到默认目录，不覆盖原目录"
+                                } else {
+                                    "把这个 URL 跟踪项目克隆到原来的本地目录"
+                                })
                                 .clicked()
                         {
                             self.send_action(Cmd::CloneRemote(p.id));

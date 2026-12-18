@@ -1,6 +1,6 @@
 use crate::git::{self, CheckResult};
 use crate::model::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -61,6 +61,43 @@ fn sanitize(name: &str) -> String {
         s = "repo".into();
     }
     s
+}
+
+fn can_clone_into(path: &Path) -> bool {
+    if !path.exists() {
+        return true;
+    }
+    path.is_dir()
+        && std::fs::read_dir(path)
+            .map(|mut it| it.next().is_none())
+            .unwrap_or(false)
+}
+
+fn free_clone_dest(base: &Path, name: &str) -> PathBuf {
+    let first = base.join(name);
+    if !first.exists() {
+        return first;
+    }
+    for i in 2..=999 {
+        let cand = base.join(format!("{name}-{i}"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    base.join(format!("{name}-{}", std::process::id()))
+}
+
+/// 选择克隆目标目录：旧路径不存在或为空目录就沿用；旧路径已存在且不是空目录时，
+/// 不覆盖里面的文件，改克隆到默认 repos_dir（重名自动加 -2、-3…）。
+fn pick_clone_dest(base: &Path, p: &Project) -> (PathBuf, bool) {
+    let old = p.path.trim();
+    if !old.is_empty() {
+        let path = Path::new(old);
+        if can_clone_into(path) {
+            return (path.to_path_buf(), false);
+        }
+    }
+    (free_clone_dest(base, &sanitize(&p.name)), true)
 }
 
 fn set_activity(store: &Store, id: u64, label: &str) {
@@ -656,7 +693,7 @@ pub fn clone_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
         s.log(LogLevel::Error, &p.name, "没有远程地址，无法拉取");
         return;
     }
-    if !p.path.trim().is_empty() {
+    if p.has_local() {
         let mut s = store.lock().unwrap();
         s.log(LogLevel::Warn, &p.name, "已有本地工作副本，跳过克隆");
         return;
@@ -666,7 +703,19 @@ pub fn clone_one(store: &Store, ctx: &egui::Context, saver: &Saver, id: u64) {
     } else {
         PathBuf::from(&settings.repos_dir)
     };
-    let dest = base.join(sanitize(&p.name));
+    let (dest, fallback) = pick_clone_dest(&base, &p);
+    if fallback && !p.path.trim().is_empty() {
+        let mut s = store.lock().unwrap();
+        s.log(
+            LogLevel::Warn,
+            &p.name,
+            format!(
+                "本地目录 {} 不是有效仓库或非空，改为克隆到 {}",
+                p.path.trim(),
+                dest.display()
+            ),
+        );
+    }
     {
         let mut s = store.lock().unwrap();
         s.log(
@@ -2074,5 +2123,46 @@ mod tests {
             assert!(!s.busy);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clone_dest_reuses_empty_path_and_keeps_nonempty_folder() {
+        let root = std::env::temp_dir().join(format!(
+            "gitwatch-clonedest-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let base = root.join("repos");
+        std::fs::create_dir_all(&base).unwrap();
+        let mut p = Project {
+            name: "archify".into(),
+            ..Default::default()
+        };
+
+        assert_eq!(pick_clone_dest(&base, &p).0, base.join("archify"));
+
+        let old = root.join("old-archify");
+        p.path = old.to_string_lossy().to_string();
+        assert_eq!(pick_clone_dest(&base, &p).0, old);
+
+        std::fs::create_dir_all(&old).unwrap();
+        assert_eq!(pick_clone_dest(&base, &p).0, old);
+
+        std::fs::write(old.join("keep.txt"), "do not delete").unwrap();
+        let (dest, fallback) = pick_clone_dest(&base, &p);
+        assert!(fallback);
+        assert_eq!(dest, base.join("archify"));
+        assert!(old.join("keep.txt").exists());
+
+        std::fs::create_dir_all(base.join("archify")).unwrap();
+        let (dest, fallback) = pick_clone_dest(&base, &p);
+        assert!(fallback);
+        assert_eq!(dest, base.join("archify-2"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
